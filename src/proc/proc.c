@@ -2434,6 +2434,25 @@ static long px_nraw(long nr, long a, long b, long c, long d)
 static volatile int g_after_fork_child;
 
 /*
+ * 宿主视角 stat（selftest 专用）：优先用裸 newfstatat，避免被本库自己的
+ * LD_PRELOAD stat() 钩子污染（Android 上 Context.filesDir 返回
+ * /data/user/0/<pkg>/...，经钩子误译会报假 ENOENT）。嵌套容器下若裸调用
+ * 失败，再回退到 stat()（与下方 [2]/[3] 的 access/faccessat 双轨一致）。
+ */
+static int px_selftest_stat(const char *path, struct stat *st)
+{
+    long rc = px_nraw(SYS_newfstatat, AT_FDCWD,
+                      (long)(uintptr_t)path, (long)(uintptr_t)st, 0);
+    if (rc == 0)
+        return 0;
+    if (stat(path, st) == 0)
+        return 0;
+    if (rc < 0 && rc > -4096)
+        errno = (int)(-rc);
+    return -1;
+}
+
+/*
  * 宿主视角的存在性/可执行性校验（2026-10-29，PTC worker 无 trampoline 配置）。
  *
  * 为什么不能用裸 access()：本库自己 hook 了 access（preload.c:5355），
@@ -3146,7 +3165,7 @@ int px_runtime_init(void)
         if (s_cfg_ldso[0] == '\0') {
             px_diag("    [3] ldso          FAIL 未解析出路径");
             nfail++;
-        } else if (stat(s_cfg_ldso, &st) != 0) {
+        } else if (px_selftest_stat(s_cfg_ldso, &st) != 0) {
             px_diag("    [3] ldso          FAIL stat(%s) errno=%d(%s)",
                     s_cfg_ldso, errno, strerror(errno));
             nfail++;
@@ -3215,7 +3234,7 @@ int px_runtime_init(void)
                 rf = getenv("PROROOT_ROOTFS");
             if (rf == NULL || rf[0] == '\0') {
                 px_diag("    [4] rootfs        WARN 未设置（某些路径翻译会退化）");
-            } else if (stat(rf, &st) != 0) {
+            } else if (px_selftest_stat(rf, &st) != 0) {
                 px_diag("    [4] rootfs        FAIL stat(%s) errno=%d(%s)",
                         rf, errno, strerror(errno));
                 nfail++;

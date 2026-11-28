@@ -239,8 +239,9 @@ bxroot 是用户态兼容运行时，**不是安全沙箱**，也不是 Android 
 3. rootfs 放应用私有目录，首次启动从 assets 解压。
 4. SELinux 禁 `link(2)`：必须 `--link2symlink`。
 5. 产物必须 16KB 页对齐。
+6. Node.js 场景若在特定设备上遇到 glibc `getaddrinfo` 失效或 `/etc/resolv.conf` 悬挂符号链接，可配合 [`tools/node-dns-preload.cjs`](tools/node-dns-preload.cjs) 做 `c-ares` 回退，并注入 `SSL_CERT_FILE`。
 
-详见 [Android / bionic 集成指南](docs/ANDROID-INTEGRATION.md)、[DSHA 适配说明](docs/DSHA-适配说明.md)、[真机验证清单](docs/真机验证清单.md)。
+详见 [Android / bionic 集成指南](docs/ANDROID-INTEGRATION.md)（含 `/data/user/0`、DNS/CA、静态 musl UDS、`NODE_COMPILE_CACHE` 与 Android 11 seccomp 实测边界）、[DSHA 适配说明](docs/DSHA-适配说明.md)、[真机验证清单](docs/真机验证清单.md)。
 
 ### 构建配置：default 与 verified
 

@@ -81,6 +81,7 @@ static const unsigned short sfb_nrs[] = {
     78, 79, 88,
     134, 135,                                   /* rt_sigaction / rt_sigprocmask */
     194, 195, 196, 197,                         /* SysV shm（dispatch 模拟） */
+    200, 203,                                   /* bind / connect (AF_UNIX) */
     221, 276, 281, 291, 439,
 };
 #define SFB_NNR    (sizeof(sfb_nrs) / sizeof(sfb_nrs[0]))

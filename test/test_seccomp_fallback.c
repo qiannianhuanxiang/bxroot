@@ -185,6 +185,28 @@ static int run_cases(void)
         waitpid(c, &st, 0);
         CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "I execve native-range program under filter (st=%x)", st);
     }
+    /* K: AF_UNIX connect(203) trapped & translated (ENAMETOOLONG proves translation ran) */
+    {
+        struct sockaddr_un un;
+        unsigned long t0 = sfb_traps;
+        int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        long rc = -1;
+
+        if (sfd >= 0) {
+            memset(&un, 0, sizeof un);
+            un.sun_family = AF_UNIX;
+            memcpy(un.sun_path, "/bxtest/", 8);
+            memset(un.sun_path + 8, 'a', 92);
+            un.sun_path[100] = '\0';
+            rc = G(sfd, (long)&un,
+                   (long)(offsetof(struct sockaddr_un, sun_path) + 101),
+                   0, 0, 0, 203);
+            close(sfd);
+        }
+        CHECK(sfd >= 0 && rc == -ENAMETOOLONG && sfb_traps > t0,
+              "K trapped AF_UNIX connect(203) translates and rejects overlong path (rc=%ld, traps=%lu)",
+              rc, sfb_traps - t0);
+    }
     /* J */
     {
         const int N = 200000, M = 2000;

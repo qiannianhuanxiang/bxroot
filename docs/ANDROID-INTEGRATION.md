@@ -68,3 +68,47 @@ NDK 不再带 `libgcc.a`，需 `-nodefaultlibs` 规避自动 `-lgcc`。
 ## 七、复现/自查命令
 
 见 `docs/` 的 Android 实测报告（bionic 编译命令逐条可粘贴）。
+
+---
+
+## 八、Android 应用集成实战补充（Ubuntu 24.04 / Node 24 / 静态 musl）
+
+以下经验来自独立 Android 原生应用在 Android 11 / 16 / 17 真机上以 `bxroot` 运行 Ubuntu 24.04 + Node.js 24 + 静态 musl 工具的实测沉淀：
+
+### 1. `/data/user/0` 与 `/data/data` 规范路径
+
+- Android 的 `Context.filesDir` 通常返回 `/data/user/0/<pkg>/files`，而部分系统路径、日志或历史版本运行时习惯 `/data/data/<pkg>/files`。
+- 在 **v0.2.5** 中，init selftest 的 `[3] ldso` 与 `[4] rootfs` 直接调用受 `LD_PRELOAD` 拦截的 `stat()`，传入 `/data/user/0/...` 时可能触发假 `ENOENT`（`selftest HAS-FAILURE (fail=1)`）。
+- 本仓库已将 `[3] ldso` / `[4] rootfs` 改为与 `[2] ulx` 一致的优先裸 `newfstatat` 检查（嵌套容器下回退 `stat()`）；若需兼容已发布的 v0.2.5 预编译包，启动器仍可将 `/data/user/0/` 规范化为 `/data/data/` 后再传入 `-r`。
+
+### 2. DNS 解析、`/etc/resolv.conf` 与 CA 证书
+
+- **清除悬挂符号链接**：Ubuntu 24.04 base rootfs 默认的 `/etc/resolv.conf` 常指向未运行的 `systemd-resolved`（悬挂符号链接），初始化 rootfs 时应删除符号链接并写入真实 `nameserver` 条目（如 `223.5.5.5`、`119.29.29.29`、`8.8.8.8`）。
+- **Node.js DNS 兜底预加载**：`bxroot` 的 `livepatch` path-relay 会重定向 glibc 内联 `openat`，但在关闭 path-relay（`BXROOT_NO_PATHRELAY=1`）或 ASLR 导致 `libc.so.6` 与 `libbxroot-runtime.so` 间距超过 `bl` 指令 ±128 MB 范围时，glibc `getaddrinfo()` 仍可能返回 `EAI_AGAIN`。仓库提供了零依赖的通用兜底脚本 [`tools/node-dns-preload.cjs`](../tools/node-dns-preload.cjs)，可通过 `NODE_OPTIONS="--require=/opt/bxroot/node-dns-preload.cjs"` 在 `dns.lookup` 失败时自动回退到走标准 libc `open()` 的 Node `c-ares` Resolver + `/etc/hosts`（支持用 `BXROOT_DNS_FALLBACK_SERVERS` 自定义兜底 DNS）。
+- **TLS CA 证书**：精简 Ubuntu rootfs 不一定自带 `ca-certificates` 包，建议打包 Mozilla CA bundle 至 `/etc/ssl/certs/ca-certificates.crt` 并注入 `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`。
+
+### 3. 静态 musl / Rust 二进制访问容器内 `AF_UNIX` 套接字
+
+- 动态程序已由 `preload.c` 提供 `AF_UNIX` `bind`/`connect`/`sendto`/`sendmsg` 路径翻译。
+- 对于无 `PT_INTERP` 的静态 ELF（例如 `aarch64-unknown-linux-musl` 编译的轻量 MCP/RPC 中继），`static_exec.c` 与 `seccomp_fallback.c` 现已补齐 `bind(200)` / `connect(203)` 的 `AF_UNIX` 路径翻译（跳过抽象命名空间、拒绝超长截断并返回 `-ENAMETOOLONG`）。
+- **注意 musl 的取消点调用形态**：musl 的 `connect()` 经过 `__syscall_cp`（系统调用号从寄存器加载，不是 `mov x8,#203 ; svc #0` 立即数形态）。在默认关闭 `BXROOT_SVC_ALL` / `BXROOT_SECCOMP_FALLBACK` 的配置下，静态 musl 进程连容器内 bind 挂载的 UDS（如 `/run/bridge/app.sock`）有两条兼容方案：
+  1. 显式启用 `BXROOT_SVC_ALL=1` 或 `BXROOT_SECCOMP_FALLBACK=1`（见 `docs/已知限制与架构能力边界.md` §2.17 的未验证边界说明）；
+  2. 更保守且零额外开销的做法：由宿主启动器向容器注入宿主机绝对 UDS 路径环境变量（如 `MYAPP_BRIDGE_HOST_SOCK=/data/data/<pkg>/files/bridge/app.sock`），静态中继优先直连宿主路径，再回退容器内路径。
+
+### 4. Node.js 24 `NODE_COMPILE_CACHE` 零字节缓存保护
+
+- 在容器内启用 `NODE_COMPILE_CACHE=/root/.cache/v8` 可显著加速 Node.js 24 / CLI 工具冷启动。
+- 实测部分 Android 环境或 `pwritev` 兼容异常可能留下全部为 0 字节的缓存文件；建议启动器在注入 `NODE_COMPILE_CACHE` 前做一次目录自检，若已有 `≥ 5` 个缓存文件且全部为 `0` 字节则自动降级跳过该变量。
+
+### 5. 最小 bind 集与凭据隔离
+
+- `bxroot` 是兼容运行时，不是安全沙箱，guest 与宿主 App 共享同一 Android UID。
+- 生产集成建议只 bind `/dev`、`/proc`、`/sys` 与 `0700` 的私有 UDS 桥接目录（可选单个显式工作区），**默认不 bind `/sdcard`**；App 侧 Keystore 密文、配对密钥与审计日志放在 bind 集之外的私有目录（如 `files/security/`），并确保 UDS 文件权限为 `0600`。
+
+### 6. Android 11（API 30）App seccomp 实机观察
+
+- 在 Android 11（API 30，Phh-Treble GSI，内核 `4.19.127`，arm64-v8a）上实测 Ubuntu 24.04（glibc 2.39）+ Node 24：
+  - 通过 `adb shell run-as <pkg>`（SELinux `runas_app`，不带 zygote App seccomp）运行容器内全部 Node 脚本均正常通过；
+  - 从 App 自身进程（`untrusted_app`，带 Android 11 seccomp 过滤器）启动同一套命令行时，`node -v` 可通过，但真正创建工作线程执行 JS 脚本时进程以 **`exit=159`（`SIGSYS`）** 退出。
+  - 同一 APK 在 Android 16 / 17 真机均正常。高度疑似 Android 11 App seccomp 策略对 glibc 2.34+ `pthread_create` 发起的 `clone3(435)` 触发 `SIGSYS`（Android 12 起改为返回 `ENOSYS` 使 glibc 回退 `clone(2)`）。
+- 尚未在 Android 11 上以实测探针拿到 `si_syscall` 最终确认；面向 Android 11 设备的集成方请将此视为已知待验证边界，或将应用 `minSdk` 设为 31（Android 12+）。
