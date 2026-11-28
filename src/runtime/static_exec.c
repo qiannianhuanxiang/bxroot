@@ -71,14 +71,17 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "static_exec.h"
@@ -266,11 +269,74 @@ static unsigned sx_path_mask(long nr)
     }
 }
 
-/* 需要补丁的站点：入参有路径，或出参是路径（getcwd=17，内核写宿主路径回来）。 */
+/* 需要补丁的站点：入参有路径、出参是路径（getcwd=17）、AF_UNIX 地址（bind=200/connect=203）、
+ * SysV shm（194..197）与 execve/execveat（221/281）。 */
 static int sx_wants_site(long nr)
 {
     return sx_path_mask(nr) != 0 || nr == 17 || (nr >= 194 && nr <= 197) ||
+           nr == 200 /* bind */ || nr == 203 /* connect */ ||
            nr == 221 /* execve */ || nr == 281 /* execveat */;
+}
+
+/*
+ * AF_UNIX sockaddr 路径翻译（静态 ELF / 内联 svc 的 bind(200) / connect(203)）。
+ *
+ * 与 preload.c 的 is_unix_path_sockaddr / translate_unix_sockaddr 同语义：
+ *   - 先校验 addrlen 边界再解引用 sa_family（防越界读）；
+ *   - 跳过抽象命名空间（sun_path[0] == '\0'）与相对路径；
+ *   - 同时兼容带尾 NUL（C/Rust）与无尾 NUL 的精确 addrlen（Go/Linux）；
+ *   - 翻译后超出 sun_path 容量时返回 -ENAMETOOLONG，绝不静默截断；
+ *   - 复用调用方的 tbuf，避免在 seccomp 信号栈上额外分配 8 KB 缓冲。
+ */
+static long sx_dispatch_unix_sockaddr(long nr, long fd, long addr_arg,
+                                      long addrlen_arg, char *tbuf,
+                                      size_t tbuf_sz)
+{
+    const struct sockaddr *addr = (const struct sockaddr *)(uintptr_t)addr_arg;
+    const struct sockaddr_un *un;
+    struct sockaddr_un dst;
+    size_t path_off = offsetof(struct sockaddr_un, sun_path);
+    size_t len, avail, plen, tl;
+    const char *nul;
+    char src_path[sizeof(dst.sun_path) + 1];
+    int tr;
+
+    if (bxroot_translate_path == NULL || addr == NULL ||
+        addrlen_arg <= (long)path_off ||
+        addrlen_arg > (long)sizeof(struct sockaddr_un))
+        return sx_sc6(nr, fd, addr_arg, addrlen_arg, 0, 0, 0);
+
+    len = (size_t)addrlen_arg;
+    if (addr->sa_family != AF_UNIX)
+        return sx_sc6(nr, fd, addr_arg, addrlen_arg, 0, 0, 0);
+
+    un = (const struct sockaddr_un *)addr;
+    avail = len - path_off;
+    /* 抽象命名空间（'\0'）或相对路径（非 '/'）：原样交内核 */
+    if (avail == 0 || un->sun_path[0] != '/')
+        return sx_sc6(nr, fd, addr_arg, addrlen_arg, 0, 0, 0);
+
+    nul = (const char *)memchr(un->sun_path, '\0', avail);
+    plen = (nul != NULL) ? (size_t)(nul - un->sun_path) : avail;
+    if (plen == 0 || plen >= sizeof(src_path))
+        return sx_sc6(nr, fd, addr_arg, addrlen_arg, 0, 0, 0);
+
+    memcpy(src_path, un->sun_path, plen);
+    src_path[plen] = '\0';
+
+    tr = bxroot_translate_path(src_path, tbuf, tbuf_sz);
+    if (tr <= 0)
+        return sx_sc6(nr, fd, addr_arg, addrlen_arg, 0, 0, 0);
+
+    tl = strlen(tbuf);
+    if (tl + 1 > sizeof(dst.sun_path))
+        return -ENAMETOOLONG;
+
+    memset(&dst, 0, sizeof(dst));
+    dst.sun_family = AF_UNIX;
+    memcpy(dst.sun_path, tbuf, tl + 1);
+    return sx_sc6(nr, fd, (long)(uintptr_t)&dst,
+                  (long)(path_off + tl + 1), 0, 0, 0);
 }
 
 /* 反向翻译：把内核写回的宿主路径剥成 guest 视角（用 runtime 自己的剥离逻辑）。 */
@@ -389,6 +455,8 @@ long px_static_dispatch(long a0, long a1, long a2, long a3, long a4, long a5,
         rr = sx_sc6(nr, a0, aa1, a2, a3, a4, a5);
         return sx_readlinkat_fixup(rr, (char *)(uintptr_t)a2, (unsigned long)a3);
     }
+    if (nr == 200 || nr == 203)
+        return sx_dispatch_unix_sockaddr(nr, a0, a1, a2, buf[0], sizeof(buf[0]));
     if (nr == 17)
         return sx_getcwd_fixup(sx_sc6(nr, a0, a1, a2, a3, a4, a5),
                                (char *)(uintptr_t)a0, (unsigned long)a1);
