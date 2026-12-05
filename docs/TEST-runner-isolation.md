@@ -57,6 +57,8 @@ L2S_INJECTED_FS_PREREQUISITE_NOT_NATIVE
 
 `RUN_RUNNER_SELFTEST.sh` 已通过，验证 PASS、明确前提SKIP、假rc2→FAIL、实际FAIL、私有哨兵损坏→ERROR 的五条顺序和所有日志留存。它只删除自己的哨兵，不操作 `/tmp` 或系统目录。自测证据 `/root/work/bxroot-runner-selftest-QcOoog`。
 
-## 下一步
+## 当前入口与剩余验证
 
-在真实可丢弃 rootfs/mount 隔离环境中逐个审查并补测48项BLOCKED，尤其raw syscall全号/路径表审计、权限与路径爆破。5项失败需要按已保留日志判断是环境契约不满足、测试错误还是实现错误，不能把大量环境失败改成成功。当前结果是可核验但不完整且失败的quick矩阵。
+[共享文件系统运行器](../test/RUN_ALL.sh) 会在启动子脚本前拦住需要真正隔离的路径参数表、TRAP 对照、安全审计、逃逸和两项爆破类探针；它们不从 `BLOCKED` 改记为 `SKIP` 或通过。即使在普通 Ubuntu CI 上，子进程、独立 `TMPDIR` 和超时也不会隔离共享文件系统。另有三项需要外层 proroot 的回归尚未完成副作用审查，仍留在 `BLOCKED`；不伪造该环境，也不改全量入口的非零退出条件。
+
+[合成自测](../test/RUN_RUNNER_SELFTEST.sh) 使用惰性命令，验证上述九项和一条新未审查项都不执行、也不生成执行日志，并保留原有 `PASS/SKIP/FAIL/FAIL/ERROR` 分类检查。[普通 CI](../.github/workflows/ci.yml) 在进入全量矩阵前先跑这条自测；自测通过只证明运行器护栏，不代表全量通过。需要真实隔离的部分仍待独立的可丢弃环境，见 [隔离审计入口的要求](TEST-isolated-audits.md)。

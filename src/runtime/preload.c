@@ -52,6 +52,10 @@
 
 #include "config.h"
 #include "l2s-runtime.h"
+#include "l2s-count.h"
+#include "l2s-transaction.h"
+#include "l2s-flags.h"
+#include "../host/session.h"
 #include "sigsys.h"
 #include "syscall_guard.h"
 #include "livepatch.h"
@@ -82,8 +86,18 @@ extern void bxroot_sysvshm_fork_child(void) __attribute__((weak));
 extern int  bxroot_fakeroot_atfork_child(void) __attribute__((weak));
 extern void bxroot_l2s_fork_child(void) __attribute__((weak));        /* 循环计数自旋锁复位 */
 
+static pthread_mutex_t g_l2s_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_l2s_init_state; /* 0=not attempted, 1=enabled, negative errno=failed */
+static __thread int g_l2s_init_reentry;
+static __thread int g_l2s_init_fork_reentered;
+
 static void bxroot_preload_fork_prepare(void)
 {
+    if (g_l2s_init_reentry) {
+        g_l2s_init_fork_reentered = 1;
+    } else {
+        (void)pthread_mutex_lock(&g_l2s_init_mutex);
+    }
     if (bxroot_sysvshm_fork_prepare != NULL)
         bxroot_sysvshm_fork_prepare();
 }
@@ -92,10 +106,21 @@ static void bxroot_preload_fork_parent(void)
 {
     if (bxroot_sysvshm_fork_parent != NULL)
         bxroot_sysvshm_fork_parent();
+    if (g_l2s_init_fork_reentered)
+        g_l2s_init_fork_reentered = 0;
+    else
+        (void)pthread_mutex_unlock(&g_l2s_init_mutex);
 }
 
 static void bxroot_preload_fork_child(void)
 {
+    if (g_l2s_init_fork_reentered) {
+        (void)syscall(SYS_exit_group, 127);
+        _exit(127);
+    }
+    pthread_mutex_t fresh_l2s_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+    memcpy(&g_l2s_init_mutex, &fresh_l2s_init_mutex, sizeof(fresh_l2s_init_mutex));
+    g_l2s_init_reentry = 0;
     /*
      * ★ fakeroot 自旋锁的 fork 复位（缺陷修复，2026-10-18）★
      *
@@ -406,6 +431,15 @@ static int l2s_real_update_small(const char *p, int delta,
                                  unsigned int *out_value);
 static int resolve_dirfd_path(int dirfd, const char *path,
                               char *out, size_t outsz);
+
+/* A rename can move an alias or replace one; check both resolved names. */
+static int l2s_lazy_rename(const char *source, const char *destination)
+{
+    int rc = bxroot_l2s_lazy_enable(source);
+    if (rc >= 0)
+        rc = bxroot_l2s_lazy_enable(destination);
+    return rc;
+}
 
 static const l2s_rt_ops L2S_OPS = {
     l2s_real_lstat, l2s_real_symlink, l2s_real_rename, l2s_real_unlink,
@@ -2114,8 +2148,8 @@ void bxroot_log(const char *fmt, ...) {
  * python3/dash/gcc/make），比 `fork`(8) 还多 —— 因为 shell **每跑一条
  * 命令**就 fork+waitpid 一次，长跑负载下这是最热的进程管理入口。
  *
- * proc.c 实现了 fork/exec/spawn 的账本记账，但**没有** hook wait 家族，
- * 后果是账本**只增不减**：
+ * proc.c 负责 fork/exec/spawn 的账本记账；没有下列 wait 钩子时，
+ * 账本会**只增不减**：
  *   - 每个 wait 掉的子进程条目永远停在 PX_LIVE；
  *   - 表逐渐填满 → 触发扩容/淘汰 → 全是 live 时 `px_ledger_add` 返回
  *     PX_EFULL → `px_fork_should_abort` 判定为「必须放弃子进程」→
@@ -2131,35 +2165,13 @@ void bxroot_log(const char *fmt, ...) {
  * ------------------------------------------------------------------
  * 语义难点：什么时候**不能**标 reaped
  * ------------------------------------------------------------------
- * 只有「这一次调用真的向调用方交付了一个子进程的终止状态」时，该 pid
- * 才算是被回收了。反之标错会把**还活着的子进程**标成 reaped，
- * 而 px_check_kill 对 reaped 一律拒绝 → 从此 kill 不掉自己的孩子
- * （功能回归，比不做还糟）。逐条：
+ * 只有本次 wait 确实消耗了终止状态，才将该子进程标为 REAPED。
+ * 失败、WNOHANG 无可报告事件、停止和继续都不记账。`waitid` 原样转发
+ * WNOWAIT：只观察、未回收；wait4 族则按既有兼容行为剥掉这一位再等。
+ * 两族都用本次调用返回的子进程 PID，不用调用者的选择参数。
  *
- *   1. `WNOHANG` 且返回 0 —— 子进程还没退出，**绝不能标**。
- *   2. `WNOHANG` 且返回 -1（ECHILD/EINTR/EINVAL）—— 同样不能标。
- *   3. `WNOWAIT` —— 内核**保留**僵尸（Linux 的 waitid 支持它，见下），
- *      同一个子进程还能被再 wait 一次 → **标了就再也回收不了**，
- *      而且它其实是 live 的。所以带 WNOWAIT 一律不标。
- *      ★ 实测记录：本容器的内核（6.1.145-android14）对 `waitid`
- *      生效 WNOWAIT，对 `wait4`/`waitpid` 返回 EINVAL(22)。
- *      为兼容后者，wait4/waitpid 遇到 WNOWAIT 时**剥掉该位转发**
- *      （等价于不带 WNOWAIT 的真实 wait4），否则调用方会拿到一个
- *      它在本文件系统上本来不会遇到的 EINVAL。
- *   4. 停下来的子进程（WUNTRACED / WCONTINUED）—— 只是**状态变化**，
- *      进程没有退出，还能被继续 wait → 不能标。判据见 px_wait_delivered_exit。
- *   5. `waitid` 的 WNOWAIT、以及 P_PIDFD/P_PGID/P_ALL 时的 pid 归属。
- *
- * 另外三条工程细节：
- *
- *   - `waitpid` 与 `wait3` 是 glibc 里的**弱别名**（`W wait3@@GLIBC_2.17`），
- *     底层是 wait4。所以三者都 hook，但各自独立转发，不互相调用 ——
- *     互相调用会让「哪一层负责标 reaped」变成看链接顺序的运气。
- *   - ERR 判断用 `rc > 0` / `si_pid > 0`，**不用** `< 0`：只要 id 类型
- *     比 pid_t 宽（某些 ABI 下 id_t 是 int），`rc < 0` 就永远为假，
- *     于是失败路径被当成成功、把不存在的 pid 标成 reaped。
- *   - 转发走的 `bxroot_real_symbol(...)` 懒加载每次判空：LD_PRELOAD 里
- *     一次空指针解引用 = 整个容器进程 SIGSEGV。
+ * 各钩子通过 `bxroot_next_symbol` 懒解析各自的 libc 入口并检查解析结果。
+ * 只有 wait3 的符号缺失时才回落到 wait4(-1, …)，由 wait4 负责记账。
  */
 
 static pid_t (*px_real_waitpid)(pid_t, int *, int) = NULL;
@@ -2169,6 +2181,7 @@ static int   (*px_real_waitid)(idtype_t, id_t, siginfo_t *, int) = NULL;
 
 static void *px_wait_dlsym(const char *name)
 {
+    int saved_errno = errno;
     /*
      * 走 linker 服务版解析（`bxroot_next_symbol`，语义 = dlsym(RTLD_NEXT)）。
      * 这里**不能**直接写 dlsym(RTLD_NEXT, …)：本库现在导出了自己的
@@ -2188,69 +2201,42 @@ static void *px_wait_dlsym(const char *name)
         fprintf(stderr, "[bxroot] wait: dlsym(%s) 失败: %s\n",
                 name, dlerror());
     }
+    errno = saved_errno;
     return p;
 }
 
-/*
- * 这一次 wait 调用，是否**真的向调用方交付了一个已终止的子进程**？
- *
- * ★ 传进来的 `options` 必须是**实际转发给内核的那一份** ★
- * 见下面 PX_WAIT4_OPTIONS 的说明：wait4/waitpid/wait3 会在转发前剥掉
- * WNOWAIT，所以那三个钩子要把剥掉后的 options 传进来（此时 WNOWAIT 已
- * 不存在，子进程**确实**被回收了，必须记账）；只有 waitid 原样转发，
- * 才用调用方的原始 options 判定。
- *
- * 判据按顺序：
- *   - options 里有 WNOWAIT → 否（僵尸被内核保留，还能再 wait）。
- *   - status 为空指针 → 保守取「否」。
- *     正常调用方不会传 NULL，但真传了就无法区分「退出」与「停止」，
- *     而 WUNTRACED/WCONTINUED 场景下标错的代价是「杀不掉自己的孩子」。
- *     代价：这种调用形态下账本不回收（退化成当前行为，不会更糟）。
- *   - WIFEXITED / WIFSIGNALED → 是。
- *   - WIFSTOPPED / WIFCONTINUED（需要 WUNTRACED / WCONTINUED 才会出现）
- *     → 否，进程还活着。
- */
-static int px_wait_delivered_exit(pid_t rc, const int *status, int options)
-{
-    if ((options & WNOWAIT) != 0) {
-        return 0;
-    }
-    if (rc <= 0 || status == NULL) {
-        return 0;
-    }
-    if (WIFEXITED(*status) || WIFSIGNALED(*status)) {
-        return 1;
-    }
-    return 0;
-}
-
-/* 记账：把一个确实回收掉的 pid 标 REAPED（账本未初始化时静默跳过）。 */
+/* 账本未初始化时静默跳过；记账不能覆盖真实 wait 留下的 errno。 */
 static void px_note_reaped(pid_t pid)
 {
-    if (pid > 0) {
-        (void)px_ledger_reap(px_runtime_ledger(), pid);
-    }
+    int saved_errno = errno;
+    (void)px_ledger_reap(px_runtime_ledger(), pid);
+    errno = saved_errno;
 }
 
 /*
- * wait4 转发的 options 归一化。
- *
- * 本内核实测：`wait4(…, WNOHANG|WNOWAIT, …)` → EINVAL，而
- * `waitid(…, WEXITED|WNOHANG|WNOWAIT, …)` 正常。Linux 的 wait4 从来
- * 没有实现过 WNOWAIT（该位只对 waitid 有意义），而 glibc 也不拦它 ——
- * 于是调用方拿到的是内核的 EINVAL。
- *
- * 我们在这里剥掉 WNOWAIT 再转发，让 wait4/waitpid 的行为在「支持
- * WNOWAIT 的内核」与「不支持的内核」上一致（都当作普通 wait）。
- * 这既是兼容性处理，也是**我们唯一能守住不标 reaped 的方式** ——
- * 因为剥掉之后那次调用真的回收了子进程，语义上确实该标。
- *
- * 注意：剥掉它只影响我们转发下去的那一份，调用方看到的 options 不变。
+ * wait4 族保留剥掉 WNOWAIT 再转发的兼容行为（Linux wait4 不接受该位）。
+ * 因此终止事件确实会被回收，不因原始 options 含 WNOWAIT 而漏记。
  */
 #define PX_WAIT4_OPTIONS(o) ((o) & ~WNOWAIT)
 
+/*
+ * wait4 族允许传 NULL 丢弃状态；仅在这时改用栈上的私有状态，以便
+ * 区分终止与停止/继续。非 NULL 原样传下去，保留底层的写回和错误语义。
+ * 只在真实 wait 返回正 PID 后读状态；WNOHANG 返回 0 或失败时不读。
+ */
+static void px_note_wait4_result(pid_t pid, const int *status)
+{
+    if (pid > 0) {
+        int st = *status;
+        if (WIFEXITED(st) || WIFSIGNALED(st)) {
+            px_note_reaped(pid);
+        }
+    }
+}
+
 pid_t waitpid(pid_t pid, int *status, int options)
 {
+    int private_status;
     pid_t rc;
 
     if (px_real_waitpid == NULL) {
@@ -2261,25 +2247,17 @@ pid_t waitpid(pid_t pid, int *status, int options)
         return -1;
     }
 
-    rc = px_real_waitpid(pid, status, PX_WAIT4_OPTIONS(options));
-
-    /*
-     * ★ WNOHANG 返回 0 时**绝不能**标 reaped ★
-     * 返回 0 的含义是「有子进程，但都还没改变状态」—— 它们全是 live 的。
-     * px_wait_delivered_exit 里的 `rc <= 0` 把 0 与 -1 一并挡掉。
-     *
-     * 传进去的是**剥掉 WNOWAIT 之后**的 options（= 真正转发下去的那份）：
-     * 既然我们让内核按普通 wait 回收了这个子进程，就必须记账，
-     * 否则 WNOWAIT 路径永远不回收（账本只增不减的原病）。
-     */
-    if (px_wait_delivered_exit(rc, status, PX_WAIT4_OPTIONS(options))) {
-        px_note_reaped(rc);
+    if (status == NULL) {
+        status = &private_status;
     }
+    rc = px_real_waitpid(pid, status, PX_WAIT4_OPTIONS(options));
+    px_note_wait4_result(rc, status);
     return rc;
 }
 
 pid_t wait4(pid_t pid, int *status, int options, struct rusage *rusage)
 {
+    int private_status;
     pid_t rc;
 
     if (px_real_wait4 == NULL) {
@@ -2291,16 +2269,18 @@ pid_t wait4(pid_t pid, int *status, int options, struct rusage *rusage)
         return -1;
     }
 
-    rc = px_real_wait4(pid, status, PX_WAIT4_OPTIONS(options), rusage);
-    if (px_wait_delivered_exit(rc, status, PX_WAIT4_OPTIONS(options))) {
-        px_note_reaped(rc);
+    if (status == NULL) {
+        status = &private_status;
     }
+    rc = px_real_wait4(pid, status, PX_WAIT4_OPTIONS(options), rusage);
+    px_note_wait4_result(rc, status);
     return rc;
 }
 
-/* wait3 = wait4(-1, ...)。glibc 里是弱别名，这里独立实现同一套语义。 */
+/* wait3 与 wait4(-1, …) 等价；仅在自己的 libc 符号缺失时回落。 */
 pid_t wait3(int *status, int options, struct rusage *rusage)
 {
+    int private_status;
     pid_t rc;
 
     if (px_real_wait3 == NULL) {
@@ -2308,48 +2288,41 @@ pid_t wait3(int *status, int options, struct rusage *rusage)
                         px_wait_dlsym("wait3");
     }
     if (px_real_wait3 == NULL) {
-        /*
-         * 回落：glibc 的 wait3 就是 wait4(-1, …)。真实符号解析不到时
-         * 走 wait4 才是**语义等价**的，返回 ENOSYS 会让调用方的
-         * 「等任意子进程」彻底失效。
-         */
         return wait4(-1, status, options, rusage);
     }
 
-    rc = px_real_wait3(status, PX_WAIT4_OPTIONS(options), rusage);
-    if (px_wait_delivered_exit(rc, status, PX_WAIT4_OPTIONS(options))) {
-        px_note_reaped(rc);
+    if (status == NULL) {
+        status = &private_status;
     }
+    rc = px_real_wait3(status, PX_WAIT4_OPTIONS(options), rusage);
+    px_note_wait4_result(rc, status);
     return rc;
 }
 
 /*
- * 从 siginfo 判定「这次 waitid 是否交付了一个已退出的子进程」。
- *
- *   - `si_pid == 0` → WNOHANG 且无人可报，**不是**一次回收。
- *     实测：内核会把 siginfo 清零（si_signo=0/si_pid=0），
- *     所以这个判据是可靠的；但很多调用方会**复用**同一个 siginfo
- *     不初始化，于是残留的旧 si_pid 会被误读成「回收了这个 pid」——
- *     所以下面再用 psi->si_pid（内核实际填的那个）核对一次。
- *   - si_code：CLD_EXITED / CLD_KILLED / CLD_DUMPED 才是终止；
- *     CLD_STOPPED / CLD_CONTINUED 是状态变化，进程还活着。
+ * 选择参数不代表实际被回收的进程：P_ALL 忽略 id，P_PGID 的 id 是
+ * 组号，P_PIDFD 的 id 是 fd。所有选择器都以本次返回的 si_pid 为准。
+ * 失败时不读 siginfo；Linux 在 WNOHANG 无事件时返回 0 并将 si_pid 置 0。
+ * infop == NULL 原样转发，没有 siginfo 可供记账。WNOWAIT 只观察，不回收。
  */
-static int px_waitid_delivered_exit(const siginfo_t *psi, int options)
+static void px_note_waitid_result(int rc, const siginfo_t *info, int options)
 {
-    if ((options & WNOWAIT) != 0 || psi == NULL) {
-        return 0;
+    if (rc != 0 || info == NULL || (options & WNOWAIT) != 0) {
+        return;
     }
-    if (psi->si_pid <= 0) {
-        return 0;
+    pid_t pid = info->si_pid;
+    if (pid <= 0) {
+        return;
     }
-    switch (psi->si_code) {
+    switch (info->si_code) {
     case CLD_EXITED:
     case CLD_KILLED:
     case CLD_DUMPED:
-        return 1;
+        px_note_reaped(pid);
+        break;
     default:
-        /* CLD_STOPPED / CLD_CONTINUED / CLD_TRAPPED — 进程没退出 */
-        return 0;
+        /* CLD_STOPPED / CLD_CONTINUED / CLD_TRAPPED — 未回收。 */
+        break;
     }
 }
 
@@ -2367,19 +2340,7 @@ int waitid(idtype_t idtype, id_t id, siginfo_t *infop, int options)
     }
 
     rc = px_real_waitid(idtype, id, infop, options);
-
-    /*
-     * 只有 P_PID/P_PIDFD 的 id 才**是**一个进程号，可以直接进账本。
-     *   - P_ALL  (id 被忽略) → 回收的是 id 未知的某个子进程，
-     *     拿 id 去标只会把 0 或垃圾值写进账本（污染 kill 判定）。
-     *   - P_PGID → id 是进程组号，不是 pid。
-     * 这两种情况只是「少一次回收」，不会误标 —— 误标的代价（把活着的
-     * 子进程标成 reaped 后杀不掉）远高于漏标（下次 wait 再收）。
-     */
-    if (rc == 0 && (idtype == P_PID || idtype == P_PIDFD) &&
-        px_waitid_delivered_exit(infop, options)) {
-        px_note_reaped((pid_t)infop->si_pid);
-    }
+    px_note_waitid_result(rc, infop, options);
     return rc;
 }
 
@@ -2426,9 +2387,13 @@ static int l2s_real_lstat(const char *p, struct stat *st)
     return rc;
 }
 
+static int l2s_guard_backing_write(const char *path);
+
 static int l2s_real_symlink(const char *t, const char *l)
 {
     static int (*fn)(const char *, const char *) = NULL;
+    if (l2s_guard_backing_write(l))
+        return -1;
     if (fn == NULL) fn = (int (*)(const char *, const char *))bxroot_next_symbol("symlink");
     if (fn == NULL) { errno = ENOSYS; return -1; }
     return fn(t, l);
@@ -2437,6 +2402,8 @@ static int l2s_real_symlink(const char *t, const char *l)
 static int l2s_real_rename(const char *o, const char *n)
 {
     static int (*fn)(const char *, const char *) = NULL;
+    if (l2s_guard_backing_write(o) || l2s_guard_backing_write(n))
+        return -1;
     if (fn == NULL) fn = (int (*)(const char *, const char *))bxroot_next_symbol("rename");
     if (fn == NULL) { errno = ENOSYS; return -1; }
     return fn(o, n);
@@ -2445,6 +2412,8 @@ static int l2s_real_rename(const char *o, const char *n)
 static int l2s_real_unlink(const char *p)
 {
     static int (*fn)(const char *) = NULL;
+    if (l2s_guard_backing_write(p))
+        return -1;
     if (fn == NULL) fn = (int (*)(const char *))bxroot_next_symbol("unlink");
     if (fn == NULL) { errno = ENOSYS; return -1; }
     return fn(p);
@@ -2484,237 +2453,64 @@ static int l2s_real_access(const char *p, int m)
     return real_access ? real_access(p, m) : access(p, m);
 }
 
-/*
- * `.cnt` 旁路小文件的读写。
- *
- * 这里**直接用 syscall()**，不走 libc 也不走 dlsym。理由：
- *   - 走 libc 会进到本文件自己的 open/read hook，路径被再翻译一次；
- *   - 这几个调用发生在 l2s 内部的记账路径上，必须绝对可靠，
- *     不该依赖 GLIBC 版本差异（glibc 2.33+ 已移除 __xstat 家族）。
- * syscall() 本身不被我们 hook，是这里唯一安全的选择。
- */
+/* Count paths have already been mapped by l2s. Do not retranslate names
+ * relative to the open parent: the lock and writes must target one inode. */
+static int l2s_guard_backing_write(const char *path)
+{
+    if (path == NULL)
+        return 0;
+    if (path[0] != '/')
+        return ro_guard_path(path);
+    if (g_config.bind_sources == NULL || g_config.bind_readonly == NULL)
+        return 0;
+    /* An internal backing path has no authoritative guest alias. Treat a
+     * matching read-only source conservatively rather than guessing one. */
+    for (int i = 0; i < g_config.bind_count; ++i) {
+        const char *source = g_config.bind_sources[i];
+        if (g_config.bind_readonly[i] && source != NULL) {
+            size_t n = strlen(source);
+            if (n != 0 && strncmp(path, source, n) == 0 &&
+                (source[n - 1] == '/' || path[n] == '/' || path[n] == '\0')) {
+                errno = EROFS;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static long l2s_count_io(long nr, long a0, long a1, long a2, long a3, long a4, long a5)
+{
+    /* Resolve the store directory once through the existing path policy.
+     * Subsequent operations use the retained directory and one component. */
+    if (nr == SYS_openat && a0 == AT_FDCWD)
+        return syscall(nr, a0, a1, a2, a3, a4, a5);
+    /* Inspect the resolved parent as well as the caller's backing spelling.
+     * Kernel DAC/SELinux still applies to every actual call. */
+    if (((nr == SYS_openat && open_flags_write_intent((int)a2)) ||
+         nr == SYS_renameat || nr == SYS_unlinkat) && ro_guard_fd((int)a0))
+        return -1;
+    return bx_session_raw(nr, a0, a1, a2, a3, a4, a5);
+}
+
 static int l2s_real_read_small(const char *p, char *b, size_t sz, size_t *len)
 {
-    long fd = syscall(SYS_openat, AT_FDCWD, p, O_RDONLY | O_CLOEXEC, 0);
-    long n;
-
-    if (fd < 0)
-        return -(int)errno;
-    n = syscall(SYS_read, (int)fd, b, sz - 1);
-    syscall(SYS_close, (int)fd);
-    if (n < 0)
-        return -(int)errno;
-    b[n] = '\0';
-    if (len != NULL)
-        *len = (size_t)n;
-    return 0;
+    return l2s_count_read_small(l2s_count_io, p, b, sz, len);
 }
 
 static int l2s_real_write_small(const char *p, const char *b, size_t len)
 {
-    /*
-     * ★ .cnt 的写入必须成对加锁（缺陷修复，2026-10-18）★
-     *
-     * l2s 的引用计数是"读 .cnt → +1 → 写回"的**读-改-写**，而
-     * l2s_real_write_small 原来是 O_TRUNC 覆盖写、全程无锁。两个线程/
-     * 进程各自 link 同一个 mid 时：都读到 2、都写回 3，实际引用已是 4
-     * → 计数少 1。之后 rm 掉足够多个名字就会提前回收仍被引用的
-     * final → **丢数据**。
-     *
-     * 这里用 **OFD 字节锁**（F_OFD_SETLKW，Linux 3.15+）在 .cnt 文件
-     * 自身上做互斥：
-     *   · 锁绑在 open 出来的 fd 上，不涉及进程身份，不会因 fork 变成
-     *     "同一进程重入"而失效（flock/F_SETLK 在 fork 后语义不同）；
-     *   · 内核在 close 时自动释放，没有泄漏路径；
-     *   · 阻塞式（SETLKW），不会像 SETLK 那样在竞争时返回 EAGAIN 把
-     *     一次正常的 link 变成失败。
-     *
-     * 注意：这里只保护**写入**。完整的读-改-写原子性还要求 read 与
-     * write 在同一把锁下完成 —— 那需要改 ops 接口（把 read/write 合并
-     * 成一个 update 回调），改动面大且有回归风险，故本轮只堵住"覆盖写
-     * 撕裂 .cnt 导致读到半截/空文件"这一半；跨进程丢更新的根治见
-     * docs 里的待办。
-     */
-    struct flock fl;
-    long fd, n;
-    int rc;
-
-    fd = syscall(SYS_openat, AT_FDCWD, p,
-                 O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0)
-        return -(int)errno;
-
-    memset(&fl, 0, sizeof fl);
-    fl.l_type   = F_WRLCK;
-    fl.l_whence = SEEK_SET;
-    fl.l_start  = 0;
-    fl.l_len    = 0;              /* 到 EOF：整文件 */
-    fl.l_pid    = 0;              /* OFD 锁必须为 0 */
-    (void)syscall(SYS_fcntl, (int)fd, F_OFD_SETLKW, &fl);
-
-    /* 截断必须在取到锁之后，否则会把别人正在写的 .cnt 清掉 */
-    rc = (int)syscall(SYS_ftruncate, (int)fd, 0);
-    if (rc == 0) {
-        n = syscall(SYS_write, (int)fd, b, len);
-        if (n < 0)
-            rc = -(int)errno;
-        else if ((size_t)n != len)
-            rc = -EIO;
-    } else {
-        rc = -(int)errno;
-    }
-
-    fl.l_type = F_UNLCK;
-    (void)syscall(SYS_fcntl, (int)fd, F_OFD_SETLK, &fl);
-    syscall(SYS_close, (int)fd);
-    return rc;
+    if (l2s_guard_backing_write(p))
+        return -EROFS;
+    return l2s_count_write_small(l2s_count_io, p, b, len);
 }
 
-/*
- * ★ .cnt 的原子读-改-写（缺陷修复，2026-10-18：跨进程丢更新）★
- *
- * 【为什么必须是一个函数，而不是给 read/write 各加一把锁】
- * 引用计数的语义是"读当前值 → ±1 → 写回"。read_small 与 write_small 是
- * 两次独立调用，锁不可能跨过它们：加在 read 上会在 write 之前就释放，
- * 加在 write 上则读已经过期。两个 bxroot 进程同时 link 同一个 mid 时：
- *
- *     P1 读 2 → P2 读 2 → P1 写 3 → P2 写 3      实际引用 4，计数 3
- *
- * 之后 rm 掉足够多个名字，l2s 会认为"没人引用了"而回收 final ——
- * **仍被引用的数据被删掉**。这是丢数据，不是显示错误。
- *
- * 【实现】打开 .cnt，用 **OFD 字节锁**（F_OFD_SETLKW）锁整个文件，
- * 在锁内完成"读 → 算新值 → 截断 → 写回"，然后解锁关闭。
- *   · OFD 锁绑在 fd 上，与进程身份无关：fork 出来的子进程各自 open
- *     各自的 fd，不会因为"同一个进程重复加锁"而直接成功（F_SETLK
- *     的经典陷阱）；
- *   · 内核在 close 时自动释放，没有泄漏路径；
- *   · 阻塞式（SETLKW）：竞争时等待而不是把一次正常 link 变成失败。
- *
- * 【为什么不用 flock】flock 的锁属于"打开的文件描述"，语义与 OFD 接近，
- * 但它与 fcntl 锁**互不互斥**；本文件其它地方（write_small）已统一用
- * OFD，保持一致才能保证同一条 .cnt 上两种路径互相看得见。
- *
- * 【空/损坏内容的处理】读到非数字或越界时按 ERANGE/EIO 失败，不猜。
- * 调用方（l2s-runtime 的 cnt_add）会把它变成 -EINVAL —— 与修前
- * read_nlink 的口径一致。
- */
 static int l2s_real_update_small(const char *p, int delta,
                                  unsigned int *out_value)
 {
-    struct flock fl;
-    char buf[32];
-    long fd, n;
-    int rc = 0;
-    unsigned long v = 0;
-    unsigned int i;
-    int digits = 0;
-
-    if (p == NULL || out_value == NULL)
-        return -EINVAL;
-
-    fd = syscall(SYS_openat, AT_FDCWD, p,
-                 O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0)
-        return -(int)errno;
-
-    memset(&fl, 0, sizeof fl);
-    fl.l_type   = F_WRLCK;
-    fl.l_whence = SEEK_SET;
-    fl.l_start  = 0;
-    fl.l_len    = 0;              /* 到 EOF：整文件 */
-    fl.l_pid    = 0;              /* OFD 锁必须为 0 */
-    if (syscall(SYS_fcntl, (int)fd, F_OFD_SETLKW, &fl) != 0) {
-        rc = -(int)errno;
-        goto out;
-    }
-
-    /* ---- 锁内：读 ---- */
-    n = syscall(SYS_read, (int)fd, buf, sizeof buf);
-    if (n < 0) {
-        rc = -(int)errno;
-        goto unlock;
-    }
-    for (i = 0; i < (unsigned int)n; i++) {
-        if (buf[i] >= '0' && buf[i] <= '9') {
-            /* 先判溢出再乘：v*10+d 一定放得进 unsigned long */
-            if (v > 0xFFFFFFFFul / 10ul) {
-                rc = -ERANGE;
-                goto unlock;
-            }
-            v = v * 10ul + (unsigned long)(buf[i] - '0');
-            if (v > 0xFFFFFFFFul) {
-                rc = -ERANGE;
-                goto unlock;
-            }
-            digits = 1;
-        } else if (buf[i] == '\n' || buf[i] == ' ') {
-            continue;             /* 容忍尾部换行/空格 */
-        } else {
-            rc = -EIO;            /* 不是计数文件 */
-            goto unlock;
-        }
-    }
-    if (!digits)
-        v = 0;                    /* 空文件 = 从未计数，按 0 起算 */
-
-    /* ---- 锁内：算新值 ---- */
-    {
-        long nv = (long)v + (long)delta;
-        if (nv < 0) {
-            rc = -ERANGE;
-            goto unlock;
-        }
-        if (nv > 0xFFFFFFFFL) {
-            rc = -EMLINK;
-            goto unlock;
-        }
-        v = (unsigned long)nv;
-    }
-
-    /*
-     * ★ 必须先把文件偏移复位再截断/写回 ★
-     *
-     * read() 之后偏移停在读到的位置；ftruncate 只改文件长度、**不动
-     * 偏移**。若直接 write，内容会从旧偏移处开始写，前面留一串 NUL
-     * 空洞 —— 下次读到的就是 "\0\0"，计数彻底坏掉。
-     *
-     * 这个坑是**探针先踩到的**：探针里同样的写法先崩在 -EIO 上，
-     * 才发现产品代码这一处也漏了。记在这里，避免以后有人"简化"掉。
-     */
-    if (syscall(SYS_lseek, (int)fd, 0, SEEK_SET) != 0) {
-        rc = -(int)errno;
-        goto unlock;
-    }
-    /* ---- 锁内：截断后写回（截断必须在锁内、写之前） ---- */
-    if (syscall(SYS_ftruncate, (int)fd, 0) != 0) {
-        rc = -(int)errno;
-        goto unlock;
-    }
-    {
-        char ob[16];
-        size_t len = 0;
-        unsigned long t = v;
-        char tmp[16];
-        int k = 0;
-        do { tmp[k++] = (char)('0' + (t % 10)); t /= 10; } while (t);
-        while (k)
-            ob[len++] = tmp[--k];
-        n = syscall(SYS_write, (int)fd, ob, len);
-        if (n < 0)
-            rc = -(int)errno;
-        else if ((size_t)n != len)
-            rc = -EIO;
-    }
-
-unlock:
-    fl.l_type = F_UNLCK;
-    (void)syscall(SYS_fcntl, (int)fd, F_OFD_SETLK, &fl);
-out:
-    syscall(SYS_close, (int)fd);
-    if (rc == 0)
-        *out_value = (unsigned int)v;
-    return rc;
+    if (l2s_guard_backing_write(p))
+        return -EROFS;
+    return l2s_count_update_small(l2s_count_io, p, delta, out_value);
 }
 
 /* 懒加载真实函数指针 */
@@ -5212,8 +5008,8 @@ int newfstatat64(int dirfd, const char *path, struct stat64 *buf, int flags) {
     return rc;
 }
 
-/* Hook: lstat */
-int lstat(const char *path, struct stat *buf) {
+/* Hook: lstat. Keep the implementation local for remove() dispatch. */
+static int bxroot_lstat_impl(const char *path, struct stat *buf) {
     ensure_real_functions();
 
     char translated[MAX_PATH_LEN];
@@ -5313,6 +5109,10 @@ int lstat(const char *path, struct stat *buf) {
         l2s_fix_symlink_size(buf, p);
 
     return rc;
+}
+
+int lstat(const char *path, struct stat *buf) {
+    return bxroot_lstat_impl(path, buf);
 }
 
 /* Hook: lstat64 */
@@ -6229,6 +6029,28 @@ char *realpath(const char *path, char *resolved) {
  * 的编码规则保持一致（编码的是宿主路径）。
  */
 /* 前向声明：定义在本文件"l2s 启用核心"一节（init_l2s 之后）。 */
+static int bxroot_l2s_txn_guard_acquire(int *active)
+{
+    int rc = bxroot_l2s_transaction_lock();
+    if (rc < 0) {
+        errno = -rc;
+        return -1;
+    }
+    *active = rc;
+    return 0;
+}
+
+static void bxroot_l2s_txn_guard_release(int *active)
+{
+    if (active != NULL && *active) {
+        (void)bxroot_l2s_transaction_unlock();
+        *active = 0;
+    }
+}
+
+#define BXROOT_L2S_TXN_GUARD int __attribute__((cleanup(bxroot_l2s_txn_guard_release))) bx_l2s_txn_active = 0
+#define BXROOT_L2S_TXN_ACQUIRE() bxroot_l2s_txn_guard_acquire(&bx_l2s_txn_active)
+
 static int l2s_autostart_on_link_failure(void);
 
 int link(const char *oldpath, const char *newpath) {
@@ -6236,6 +6058,7 @@ int link(const char *oldpath, const char *newpath) {
     char told[MAX_PATH_LEN], tnew[MAX_PATH_LEN];
     const char *po = oldpath, *pn = newpath;
     int rc;
+    BXROOT_L2S_TXN_GUARD;
 
     /* 只读 bind：新建链接是写意图，判 newpath 落点 */
     if (ro_guard_path(newpath)) return -1;
@@ -6243,7 +6066,20 @@ int link(const char *oldpath, const char *newpath) {
     if (translate_path(oldpath, told, sizeof(told)) > 0) po = told;
     if (translate_path(newpath, tnew, sizeof(tnew)) > 0) pn = tnew;
 
+    /* A cold process can see a pre-existing l2s alias from another process.
+     * Detect it before the kernel can successfully hard-link the symlink inode. */
+    if (!l2s_rt_enabled()) {
+        ensure_real_functions();
+        int lazy_rc = bxroot_l2s_lazy_enable(po);
+        if (lazy_rc < 0) { errno = -lazy_rc; return -1; }
+    }
     if (l2s_rt_enabled()) {
+        if (BXROOT_L2S_TXN_ACQUIRE() != 0)
+            return -1;
+        po = oldpath;
+        pn = newpath;
+        if (translate_path(oldpath, told, sizeof(told)) > 0) po = told;
+        if (translate_path(newpath, tnew, sizeof(tnew)) > 0) pn = tnew;
         rc = l2s_rt_link(po, pn);
         if (rc == 0)
             return 0;
@@ -6266,8 +6102,21 @@ int link(const char *oldpath, const char *newpath) {
      * EEXIST、EXDEV…）是**调用方自己的问题**，回退只会掩盖真实故障。
      * 详见上方 l2s_autostart_on_link_failure() 的注释。
      */
-    if ((errno == EACCES || errno == EPERM || errno == ENOSYS) &&
-        l2s_autostart_on_link_failure()) {
+    int native_error = errno;
+    int autostart = 0;
+    if (native_error == EACCES || native_error == EPERM || native_error == ENOSYS)
+        autostart = l2s_autostart_on_link_failure();
+    if (autostart < 0) { errno = -autostart; return -1; }
+    if (autostart > 0) {
+        int txn_was_active = bx_l2s_txn_active;
+        if (!txn_was_active && BXROOT_L2S_TXN_ACQUIRE() != 0)
+            return -1;
+        if (!txn_was_active) {
+            po = oldpath;
+            pn = newpath;
+            if (translate_path(oldpath, told, sizeof(told)) > 0) po = told;
+            if (translate_path(newpath, tnew, sizeof(tnew)) > 0) pn = tnew;
+        }
         rc = l2s_rt_link(po, pn);
         if (rc == 0)
             return 0;
@@ -6276,7 +6125,8 @@ int link(const char *oldpath, const char *newpath) {
             return -1;
         }
     }
-    return rc;
+    errno = native_error;
+    return -1;
 }
 
 int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
@@ -6284,11 +6134,33 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
     static int (*fn)(int, const char *, int, const char *, int) = NULL;
     char told[MAX_PATH_LEN], tnew[MAX_PATH_LEN];
     char jo[MAX_PATH_LEN], jn[MAX_PATH_LEN];
+    const int original_olddirfd = olddirfd;
+    const int original_newdirfd = newdirfd;
     const char *po = oldpath, *pn = newpath;
     int rc;
+    BXROOT_L2S_TXN_GUARD;
 
+    if (fn == NULL) fn = (int (*)(int, const char *, int, const char *, int))bxroot_next_symbol("linkat");
+    if (fn == NULL) { errno = ENOSYS; return -1; }
+    if (!bxroot_linkat_flags_valid((unsigned int)flags))
+        return fn(original_olddirfd, oldpath, original_newdirfd, newpath, flags);
     /* 只读 bind：新建链接写意图，判 newpath 落点（按 newdirfd 解析） */
     if (ro_guard_at(newdirfd, newpath)) return -1;
+
+    if (fn == NULL) fn = (int (*)(int, const char *, int, const char *, int))bxroot_next_symbol("linkat");
+    if (fn == NULL) { errno = ENOSYS; return -1; }
+
+    /* AT_EMPTY_PATH names the source through a descriptor rather than a
+     * resolvable pathname. Pass it to the kernel only while l2s is inactive;
+     * an active path-count store cannot safely account for an unknown fd. */
+    if ((flags & BXROOT_AT_EMPTY_PATH) && oldpath != NULL && oldpath[0] == '\0') {
+        if (l2s_rt_enabled()) { errno = EOPNOTSUPP; return -1; }
+        pn = resolve_host_path(newdirfd, newpath, jn, sizeof(jn), tnew, sizeof(tnew));
+        if (host_path_is_passthrough(newdirfd, newpath, pn))
+            return fn(original_olddirfd, oldpath, original_newdirfd, newpath, flags);
+        if (pn != NULL && pn[0] == '/') newdirfd = AT_FDCWD;
+        return fn(olddirfd, oldpath, newdirfd, pn, flags);
+    }
 
     /* ★ BXR-ESC-4：先按 dirfd 拼绝对再翻译（`..` 夹紧），否则相对名
      * `../x` 会被内核按 dirfd 解析出 rootfs 之外（实测新路径侧可逃逸）。
@@ -6309,17 +6181,37 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
         if (fn == NULL) { errno = ENOSYS; return -1; }
         return fn(olddirfd, oldpath, newdirfd, newpath, flags);
     }
+
+    /* Probe oldpath before the kernel fast path: a cold process may see a
+     * l2s alias created by another process. */
+    if (!l2s_rt_enabled()) {
+        ensure_real_functions();
+        int lazy_rc = bxroot_l2s_lazy_enable(po);
+        if (lazy_rc < 0) { errno = -lazy_rc; return -1; }
+    }
+    if (l2s_rt_enabled() && BXROOT_L2S_TXN_ACQUIRE() != 0)
+        return -1;
+    if (l2s_rt_enabled()) {
+        olddirfd = original_olddirfd;
+        newdirfd = original_newdirfd;
+        po = resolve_host_path(olddirfd, oldpath, jo, sizeof(jo), told, sizeof(told));
+        pn = resolve_host_path(newdirfd, newpath, jn, sizeof(jn), tnew, sizeof(tnew));
+        if (host_path_is_passthrough(olddirfd, oldpath, po) ||
+            host_path_is_passthrough(newdirfd, newpath, pn))
+            return fn(original_olddirfd, oldpath, original_newdirfd, newpath, flags);
+    }
     if (po != NULL && po[0] == '/') olddirfd = AT_FDCWD;
     if (pn != NULL && pn[0] == '/') newdirfd = AT_FDCWD;
 
     if (l2s_rt_enabled()) {
-        rc = l2s_rt_link(po, pn);
-        if (rc == 0)
-            return 0;
-        if (rc != L2S_RT_PASSTHRU) {
-            errno = -rc;
+        if (!bxroot_linkat_l2s_supported((unsigned int)flags)) {
+            /* Path-only accounting cannot model FOLLOW/EMPTY_PATH source ABI. */
+            errno = EOPNOTSUPP;
             return -1;
         }
+        rc = l2s_rt_link(po, pn);
+        if (rc == 0) return 0;
+        if (rc != L2S_RT_PASSTHRU) { errno = -rc; return -1; }
     }
 
     if (fn == NULL) fn = (int (*)(int, const char *, int, const char *, int))bxroot_next_symbol("linkat");
@@ -6328,9 +6220,26 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
     if (rc == 0)
         return 0;
 
-    /* 与 link() 同理：环境禁硬链接时自动启用 l2s（见那里的注释） */
-    if ((errno == EACCES || errno == EPERM || errno == ENOSYS) &&
-        l2s_autostart_on_link_failure()) {
+    int native_error = errno;
+    int autostart = 0;
+    if (flags == 0 && (native_error == EACCES || native_error == EPERM || native_error == ENOSYS))
+        autostart = l2s_autostart_on_link_failure();
+    if (autostart < 0) { errno = -autostart; return -1; }
+    if (autostart > 0) {
+        int txn_was_active = bx_l2s_txn_active;
+        if (!txn_was_active && BXROOT_L2S_TXN_ACQUIRE() != 0)
+            return -1;
+        if (!txn_was_active) {
+            olddirfd = original_olddirfd;
+            newdirfd = original_newdirfd;
+            po = resolve_host_path(olddirfd, oldpath, jo, sizeof(jo), told, sizeof(told));
+            pn = resolve_host_path(newdirfd, newpath, jn, sizeof(jn), tnew, sizeof(tnew));
+            if (host_path_is_passthrough(olddirfd, oldpath, po) ||
+                host_path_is_passthrough(newdirfd, newpath, pn))
+                return fn(original_olddirfd, oldpath, original_newdirfd, newpath, flags);
+            if (po != NULL && po[0] == '/') olddirfd = AT_FDCWD;
+            if (pn != NULL && pn[0] == '/') newdirfd = AT_FDCWD;
+        }
         rc = l2s_rt_link(po, pn);
         if (rc == 0)
             return 0;
@@ -6339,21 +6248,33 @@ int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
             return -1;
         }
     }
-    return rc;
+    errno = native_error;
+    return -1;
 }
 
 /* Hook: unlink —— 递减链长，归零才真正回收 */
-int unlink(const char *path) {
+static int bxroot_unlink_impl(const char *path) {
     static int (*fn)(const char *) = NULL;
     char translated[MAX_PATH_LEN];
     const char *p = path;
     int rc;
+    BXROOT_L2S_TXN_GUARD;
 
     if (ro_guard_path(path)) return -1;
 
     if (translate_path(path, translated, sizeof(translated)) > 0) p = translated;
+    if (!l2s_rt_enabled()) {
+        ensure_real_functions();
+        int lazy_rc = bxroot_l2s_lazy_enable(p);
+        if (lazy_rc < 0) { errno = -lazy_rc; return -1; }
+    }
 
     if (l2s_rt_enabled()) {
+        if (BXROOT_L2S_TXN_ACQUIRE() != 0)
+            return -1;
+        p = path;
+        if (translate_path(path, translated, sizeof(translated)) > 0)
+            p = translated;
         rc = l2s_rt_unlink(p);
         if (rc == 0)
             return 0;
@@ -6366,6 +6287,10 @@ int unlink(const char *path) {
     if (fn == NULL) fn = (int (*)(const char *))bxroot_next_symbol("unlink");
     if (fn == NULL) { errno = ENOSYS; return -1; }
     return fn(p);
+}
+
+int unlink(const char *path) {
+    return bxroot_unlink_impl(path);
 }
 
 /* ------------------------------------------------------------------ */
@@ -7722,13 +7647,20 @@ int unlinkat(int dirfd, const char *path, int flags) {
     char translated[MAX_PATH_LEN];
     char joined[MAX_PATH_LEN];
     const char *p = path;
+    const int original_dirfd = dirfd;
     int rc;
+    BXROOT_L2S_TXN_GUARD;
 
     if (fn == NULL)
         fn = (int (*)(int, const char *, int))bxroot_next_symbol("unlinkat");
     if (fn == NULL) { errno = ENOSYS; return -1; }
+    if (!bxroot_unlinkat_flags_valid((unsigned int)flags))
+        return fn(dirfd, path, flags);
 
     if (ro_guard_at(dirfd, path)) return -1;
+    if (l2s_rt_enabled() && bxroot_unlinkat_l2s_supported((unsigned int)flags) &&
+        BXROOT_L2S_TXN_ACQUIRE() != 0)
+        return -1;
 
     /* ★ BXR-ESC-4：先按 dirfd 拼绝对再翻译（`..` 夹紧），理由见 faccessat */
     p = resolve_host_path(dirfd, path, joined, sizeof(joined),
@@ -7745,8 +7677,26 @@ int unlinkat(int dirfd, const char *path, int flags) {
     if (p != NULL && p[0] == '/')
         dirfd = AT_FDCWD;
 
+    if (bxroot_unlinkat_l2s_supported((unsigned int)flags) && !l2s_rt_enabled()) {
+        ensure_real_functions();
+        int lazy_rc = bxroot_l2s_lazy_enable(p);
+        if (lazy_rc < 0) { errno = -lazy_rc; return -1; }
+    }
+    if (bxroot_unlinkat_l2s_supported((unsigned int)flags) && l2s_rt_enabled() &&
+        !bx_l2s_txn_active) {
+        if (BXROOT_L2S_TXN_ACQUIRE() != 0)
+            return -1;
+        dirfd = original_dirfd;
+        p = resolve_host_path(dirfd, path, joined, sizeof(joined),
+                              translated, sizeof(translated));
+        if (host_path_is_passthrough(dirfd, path, p))
+            return fn(original_dirfd, path, flags);
+        if (p != NULL && p[0] == '/')
+            dirfd = AT_FDCWD;
+    }
+
     /* 只在"删除文件"时走 l2s（AT_REMOVEDIR 删的是目录，与硬链接无关） */
-    if (l2s_rt_enabled() && (flags & AT_REMOVEDIR) == 0) {
+    if (l2s_rt_enabled() && bxroot_unlinkat_l2s_supported((unsigned int)flags)) {
         rc = l2s_rt_unlink(p);
         if (rc == 0)
             return 0;
@@ -7796,7 +7746,7 @@ int mkdirat(int dirfd, const char *path, mode_t mode) {
     return fn(dirfd, p, mode);
 }
 
-int rmdir(const char *path) {
+static int bxroot_rmdir_impl(const char *path) {
     static int (*fn)(const char *) = NULL;
     char translated[MAX_PATH_LEN];
     const char *p = path;
@@ -7810,6 +7760,21 @@ int rmdir(const char *path) {
     if (translate_follow(path, translated, sizeof(translated), 1) > 0)
         p = translated;
     return fn(p);
+}
+
+int rmdir(const char *path) {
+    return bxroot_rmdir_impl(path);
+}
+
+/* Keep dispatch within this DSO: calling the public symbols here could
+ * bind to libc (for example when the runtime is loaded with RTLD_LOCAL),
+ * skipping path translation and the l2s unlink transaction. */
+int remove(const char *path)
+{
+    struct stat st;
+    if (bxroot_lstat_impl(path, &st) != 0)
+        return -1;
+    return S_ISDIR(st.st_mode) ? bxroot_rmdir_impl(path) : bxroot_unlink_impl(path);
 }
 
 int symlink(const char *target, const char *linkpath) {
@@ -8105,19 +8070,19 @@ void bxroot_devshm_init(void)
 /*
  * rename 族共享：newpath 是伪造链接且会被覆盖时，做与 unlink 相同的
  * 递减/回收（实测缺陷与设计说明见 l2s-runtime.c 的
- * l2s_rt_rename_replace_prepare）。first 参数是用来懒启用的宿主路径。
+ * l2s_rt_rename_replace_prepare）。调用者负责懒启用探测，并在已启用时于锁内解析路径。
  * 返回值同 l2s_rt_rename_replace_prepare。
  */
-static int l2s_rename_replace_pre(const char *lazy_probe,
-                                  const char *ao, const char *an,
+static int l2s_rename_replace_pre(const char *ao, const char *an,
                                   char *mid, size_t midsz,
-                                  char *fin, size_t finsz)
+                                  char *fin, size_t finsz,
+                                  int prepare_replace)
 {
     if (an == NULL || ao == NULL)
         return 0;
     if (!l2s_rt_enabled())
-        (void)bxroot_l2s_lazy_enable(lazy_probe);
-    if (!l2s_rt_enabled())
+        return 0;
+    if (!prepare_replace)
         return 0;
     return l2s_rt_rename_replace_prepare(ao, an, mid, midsz, fin, finsz);
 }
@@ -8126,6 +8091,7 @@ int rename(const char *oldpath, const char *newpath) {
     static int (*fn)(const char *, const char *) = NULL;
     char to[MAX_PATH_LEN], tn[MAX_PATH_LEN];
     const char *po = oldpath, *pn = newpath;
+    BXROOT_L2S_TXN_GUARD;
 
     if (fn == NULL)
         fn = (int (*)(const char *, const char *))bxroot_next_symbol("rename");
@@ -8138,21 +8104,33 @@ int rename(const char *oldpath, const char *newpath) {
     if (translate_path(oldpath, to, sizeof(to)) > 0) po = to;
     if (translate_path(newpath, tn, sizeof(tn)) > 0) pn = tn;
 
-    /* l2s：改名伪造硬链接时，把中间层与数据文件一起搬走（本层当前透传，
-     * 理由见 l2s-runtime.c 里 l2s_rt_rename 的长注释） */
-    if (l2s_rt_enabled()) {
-        int rc = l2s_rt_rename(po, pn);
-        if (rc == 0) return 0;
-        if (rc != L2S_RT_PASSTHRU) { errno = -rc; return -1; }
-    }
+    /* l2s：改名伪造硬链接时，运行时当前透传；仍在共享事务锁内调用。 */
     {
         char jo[MAX_PATH_LEN], ho[MAX_PATH_LEN], jn[MAX_PATH_LEN], hn[MAX_PATH_LEN];
         char mid[MAX_PATH_LEN], fin[MAX_PATH_LEN];
-        const char *ao = resolve_host_path(AT_FDCWD, oldpath, jo, sizeof(jo), ho, sizeof(ho));
-        const char *an = resolve_host_path(AT_FDCWD, newpath, jn, sizeof(jn), hn, sizeof(hn));
-        int pre = l2s_rename_replace_pre(an, ao, an, mid, sizeof(mid),
-                                         fin, sizeof(fin));
+        const char *ao, *an;
+        if (!l2s_rt_enabled()) {
+            ao = resolve_host_path(AT_FDCWD, oldpath, jo, sizeof(jo), ho, sizeof(ho));
+            an = resolve_host_path(AT_FDCWD, newpath, jn, sizeof(jn), hn, sizeof(hn));
+            int lazy_rc = l2s_lazy_rename(ao, an);
+            if (lazy_rc < 0) { errno = -lazy_rc; return -1; }
+        }
+        if (l2s_rt_enabled() && BXROOT_L2S_TXN_ACQUIRE() != 0)
+            return -1;
+        ao = resolve_host_path(AT_FDCWD, oldpath, jo, sizeof(jo), ho, sizeof(ho));
+        an = resolve_host_path(AT_FDCWD, newpath, jn, sizeof(jn), hn, sizeof(hn));
+        if (ao != NULL && ao[0] == '/') po = ao;
+        if (an != NULL && an[0] == '/') pn = an;
+        if (l2s_rt_enabled()) {
+            int lrc = l2s_rt_rename(po, pn);
+            if (lrc == 0) return 0;
+            if (lrc != L2S_RT_PASSTHRU) { errno = -lrc; return -1; }
+        }
+        int pre = l2s_rename_replace_pre(ao, an, mid, sizeof(mid),
+                                         fin, sizeof(fin), 1);
         int rc;
+        if (pre < 0)
+            return -1;
         if (pre == 2) return 0;
         rc = fn(po, pn);
         if (rc == 0 && pre == 1)
@@ -8163,8 +8141,8 @@ int rename(const char *oldpath, const char *newpath) {
 
 int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
     static int (*fn)(int, const char *, int, const char *) = NULL;
-    char to[MAX_PATH_LEN], tn[MAX_PATH_LEN];
     const char *po = oldpath, *pn = newpath;
+    BXROOT_L2S_TXN_GUARD;
 
     if (fn == NULL)
         fn = (int (*)(int, const char *, int, const char *))
@@ -8174,21 +8152,36 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
     if (ro_guard_at(olddirfd, oldpath) || ro_guard_at(newdirfd, newpath))
         return -1;
 
-    if (translate_path(oldpath, to, sizeof(to)) > 0) po = to;
-    if (translate_path(newpath, tn, sizeof(tn)) > 0) pn = tn;
     {
         char jo[MAX_PATH_LEN], ho[MAX_PATH_LEN], jn[MAX_PATH_LEN], hn[MAX_PATH_LEN];
         char mid[MAX_PATH_LEN], fin[MAX_PATH_LEN];
-        const char *ao = resolve_host_path(olddirfd, oldpath, jo, sizeof(jo), ho, sizeof(ho));
-        const char *an = resolve_host_path(newdirfd, newpath, jn, sizeof(jn), hn, sizeof(hn));
-        int pre = l2s_rename_replace_pre(an, ao, an, mid, sizeof(mid),
-                                         fin, sizeof(fin));
+        const char *ao, *an;
+        if (!l2s_rt_enabled()) {
+            ao = resolve_host_path(olddirfd, oldpath, jo, sizeof(jo), ho, sizeof(ho));
+            an = resolve_host_path(newdirfd, newpath, jn, sizeof(jn), hn, sizeof(hn));
+            if (host_path_is_passthrough(olddirfd, oldpath, ao) ||
+                host_path_is_passthrough(newdirfd, newpath, an))
+                return fn(olddirfd, oldpath, newdirfd, newpath);
+            int lazy_rc = l2s_lazy_rename(ao, an);
+            if (lazy_rc < 0) { errno = -lazy_rc; return -1; }
+        }
+        if (l2s_rt_enabled() && BXROOT_L2S_TXN_ACQUIRE() != 0)
+            return -1;
+        ao = resolve_host_path(olddirfd, oldpath, jo, sizeof(jo), ho, sizeof(ho));
+        an = resolve_host_path(newdirfd, newpath, jn, sizeof(jn), hn, sizeof(hn));
+        if (host_path_is_passthrough(olddirfd, oldpath, ao) ||
+            host_path_is_passthrough(newdirfd, newpath, an))
+            return fn(olddirfd, oldpath, newdirfd, newpath);
+        int pre = l2s_rename_replace_pre(ao, an, mid, sizeof(mid),
+                                         fin, sizeof(fin), 1);
         int rc;
         /* ★ BXR-ESC-4：用 dirfd 解析出的绝对宿主路径（`..` 已夹紧）作为
          * 真正 rename 的入参，否则相对名 `../x` 会被内核按 dirfd 解析出
          * rootfs 之外。ao/an 绝对 → 内核忽略 dirfd。 */
         if (ao != NULL && ao[0] == '/') { po = ao; olddirfd = AT_FDCWD; }
         if (an != NULL && an[0] == '/') { pn = an; newdirfd = AT_FDCWD; }
+        if (pre < 0)
+            return -1;
         if (pre == 2) return 0;
         rc = fn(olddirfd, po, newdirfd, pn);
         if (rc == 0 && pre == 1)
@@ -9175,37 +9168,59 @@ int creat(const char *path, mode_t mode) {
 int renameat2(int olddirfd, const char *oldpath, int newdirfd,
               const char *newpath, unsigned int flags) {
     static int (*fn)(int, const char *, int, const char *, unsigned int) = NULL;
-    char to[MAX_PATH_LEN], tn[MAX_PATH_LEN];
     const char *po = oldpath, *pn = newpath;
+    BXROOT_L2S_TXN_GUARD;
 
     if (fn == NULL)
         fn = (int (*)(int, const char *, int, const char *, unsigned int))
              bxroot_next_symbol("renameat2");
     if (fn == NULL) { errno = ENOSYS; return -1; }
+    if (!bxroot_renameat2_flags_valid(flags))
+        return fn(olddirfd, oldpath, newdirfd, newpath, flags);
+    if (bxroot_renameat2_l2s_whiteout_unsupported(flags) && l2s_rt_enabled()) {
+        /* WHITEOUT replaces the source link with a marker; the current l2s
+         * backend has no corresponding count transition, so fail closed. */
+        errno = EOPNOTSUPP;
+        return -1;
+    }
 
     if (ro_guard_at(olddirfd, oldpath) || ro_guard_at(newdirfd, newpath))
         return -1;
 
-    if (translate_path(oldpath, to, sizeof(to)) > 0) po = to;
-    if (translate_path(newpath, tn, sizeof(tn)) > 0) pn = tn;
     {
         char jo[MAX_PATH_LEN], ho[MAX_PATH_LEN], jn[MAX_PATH_LEN], hn[MAX_PATH_LEN];
         char mid[MAX_PATH_LEN], fin[MAX_PATH_LEN];
-        const char *ao = resolve_host_path(olddirfd, oldpath, jo, sizeof(jo), ho, sizeof(ho));
-        const char *an = resolve_host_path(newdirfd, newpath, jn, sizeof(jn), hn, sizeof(hn));
+        const char *ao, *an;
+        if (!l2s_rt_enabled()) {
+            ao = resolve_host_path(olddirfd, oldpath, jo, sizeof(jo), ho, sizeof(ho));
+            an = resolve_host_path(newdirfd, newpath, jn, sizeof(jn), hn, sizeof(hn));
+            if (host_path_is_passthrough(olddirfd, oldpath, ao) ||
+                host_path_is_passthrough(newdirfd, newpath, an))
+                return fn(olddirfd, oldpath, newdirfd, newpath, flags);
+            int lazy_rc = l2s_lazy_rename(ao, an);
+            if (lazy_rc < 0) { errno = -lazy_rc; return -1; }
+        }
+        if (bxroot_renameat2_l2s_whiteout_unsupported(flags) && l2s_rt_enabled()) {
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+        if (l2s_rt_enabled() && BXROOT_L2S_TXN_ACQUIRE() != 0)
+            return -1;
+        ao = resolve_host_path(olddirfd, oldpath, jo, sizeof(jo), ho, sizeof(ho));
+        an = resolve_host_path(newdirfd, newpath, jn, sizeof(jn), hn, sizeof(hn));
         int pre = 0;
         int rc;
         /* 任一端无法映射 => 原样透传（理由见 renameat 同款注释） */
         if (host_path_is_passthrough(olddirfd, oldpath, ao) ||
             host_path_is_passthrough(newdirfd, newpath, an))
             return fn(olddirfd, oldpath, newdirfd, newpath, flags);
-        /* RENAME_EXCHANGE(2)/NOREPLACE(1)：不覆盖任何东西，不记账 */
-        pre = (flags & 3u) ? 0
-            : l2s_rename_replace_pre(an, ao, an, mid, sizeof(mid),
-                                     fin, sizeof(fin));
+        pre = l2s_rename_replace_pre(ao, an, mid, sizeof(mid),
+                                     fin, sizeof(fin), bxroot_renameat2_l2s_replace_supported(flags));
         /* ★ BXR-ESC-4：用夹紧后的绝对宿主路径，理由见 renameat */
         if (ao != NULL && ao[0] == '/') { po = ao; olddirfd = AT_FDCWD; }
         if (an != NULL && an[0] == '/') { pn = an; newdirfd = AT_FDCWD; }
+        if (pre < 0)
+            return -1;
         if (pre == 2) return 0;
         rc = fn(olddirfd, po, newdirfd, pn, flags);
         if (rc == 0 && pre == 1)
@@ -14252,7 +14267,7 @@ static void init_fakeroot(void) {
  * 保证两种启用方式的配置语义**完全一致** —— 这正是
  * "同一套规则不写两处"的落点。
  */
-static void l2s_enable_core(void) {
+static int l2s_enable_core_impl(void) {
     l2s_config cfg;
 
     /*
@@ -14314,6 +14329,21 @@ static void l2s_enable_core(void) {
             cfg.l2s_dir = NULL;                 /* 显式散落 */
         } else {
             cfg.l2s_dir = env;
+        }
+        if (cfg.l2s_dir != NULL && cfg.l2s_dir[0] != '/') {
+            char cwd[MAX_PATH_LEN];
+            if (getcwd(cwd, sizeof(cwd)) == NULL) {
+                int error = errno;
+                LOG("l2s: cannot anchor relative centralized directory: %s", strerror(error));
+                return error != 0 ? -error : -EIO;
+            }
+            int n = snprintf(l2s_dir_buf, sizeof(l2s_dir_buf), "%s/%s",
+                             cwd, cfg.l2s_dir);
+            if (n <= 0 || (size_t)n >= sizeof(l2s_dir_buf)) {
+                LOG("l2s: relative centralized directory exceeds path bound");
+                return -ENAMETOOLONG;
+            }
+            cfg.l2s_dir = l2s_dir_buf;
         }
     }
 
@@ -14429,6 +14459,13 @@ static void l2s_enable_core(void) {
             LOG("l2s: 无法创建集中目录 %s: %s —— link() 将失效",
                 cfg.l2s_dir, strerror(errno));
         }
+        int lock_rc = bxroot_l2s_transaction_configure(cfg.l2s_dir);
+        if (lock_rc != 0) {
+            LOG("l2s: 无法初始化集中事务锁 %s: %s —— 禁用 l2s",
+                cfg.l2s_dir, strerror(-lock_rc));
+            l2s_rt_shutdown();
+            return lock_rc;
+        }
     }
 
     /*
@@ -14442,8 +14479,36 @@ static void l2s_enable_core(void) {
      */
     cfg.scheme = L2S_SCHEME_PROROOT;
 
-    l2s_rt_init(&L2S_OPS, &cfg);
+    int init_rc = l2s_rt_init(&L2S_OPS, &cfg);
+    if (init_rc != 0) {
+        LOG("l2s initialization failed: rc=%d", init_rc);
+        return init_rc;
+    }
     LOG("l2s enabled: dir=%s", cfg.l2s_dir ? cfg.l2s_dir : "(beside file)");
+    return 0;
+}
+
+/* Lazy link failures can race across application threads. Serialize the entire
+ * one-time setup/configure/init sequence before l2s_rt_enabled is published. */
+static int l2s_enable_core(void)
+{
+    int rc;
+    if (g_l2s_init_reentry)
+        return -EDEADLK;
+    g_l2s_init_reentry = 1;
+    rc = pthread_mutex_lock(&g_l2s_init_mutex);
+    if (rc != 0) {
+        g_l2s_init_reentry = 0;
+        return -rc;
+    }
+    rc = __atomic_load_n(&g_l2s_init_state, __ATOMIC_ACQUIRE);
+    if (rc == 0) {
+        rc = l2s_enable_core_impl();
+        __atomic_store_n(&g_l2s_init_state, rc == 0 ? 1 : rc, __ATOMIC_RELEASE);
+    }
+    (void)pthread_mutex_unlock(&g_l2s_init_mutex);
+    g_l2s_init_reentry = 0;
+    return rc < 0 ? rc : 0;
 }
 
 /*
@@ -14469,15 +14534,28 @@ static void init_l2s(void) {
         return;
     }
 
-    l2s_enable_core();
+    int saved_errno = errno;
+    int rc = l2s_enable_core();
+    if (rc < 0) {
+        char warning[96];
+        /* Constructor diagnostics must remain visible in non-verbose builds. */
+        int n = snprintf(warning, sizeof(warning),
+                         "bxroot: requested l2s initialization failed (errno=%d)\n", -rc);
+        if (n > 0 && (size_t)n < sizeof(warning)) {
+            /* Best effort only: diagnostics must not change constructor behavior. */
+            ssize_t written = write(STDERR_FILENO, warning, (size_t)n);
+            (void)written;
+        }
+    }
+    errno = saved_errno;
 }
 
 static int l2s_autostart_on_link_failure(void) {
     if (l2s_rt_enabled())
         return 1;                       /* 已经启用 */
     LOG("link() 被内核拒绝 —— 自动启用 l2s（与参考实现 行为对齐）");
-    l2s_enable_core();
-    return l2s_rt_enabled();
+    int rc = l2s_enable_core();
+    return rc < 0 ? rc : l2s_rt_enabled();
 }
 
 /*
@@ -14521,29 +14599,31 @@ int bxroot_l2s_lazy_enable(const char *host_path)
     if (real_lstat == NULL)
         return 0;
 
-    /* 普通文件（绝大多数）在这里就返回：零额外开销 */
+    int saved_errno = errno;
+    int result = 0;
+    /* Probing is advisory; callers only consume the explicit return value. */
     if (real_lstat(host_path, &st) != 0 || !S_ISLNK(st.st_mode))
-        return 0;
+        goto done;
 
     if (real_readlink == NULL)
-        return 0;
+        goto done;
     n = real_readlink(host_path, buf, sizeof(buf) - 1);
-    if (n <= 0)
-        return 0;
+    if (n <= 0 || (size_t)n >= sizeof(buf) - 1 ||
+        memchr(buf, '\0', (size_t)n) != NULL)
+        goto done;
     buf[n] = '\0';
 
-    /* 判据：链接目标（或其 basename）带 l2s 前缀 → 是本层产物 */
-    if (strncmp(buf, ".l2s.", 5) == 0) {
-        l2s_enable_core();
-        return l2s_rt_enabled();
-    }
+    /* Disambiguate an ordinary path from an alias we cannot initialize.
+     * Mutating callers must not treat the latter as a kernel fallback. */
     base = strrchr(buf, '/');
     base = (base != NULL) ? base + 1 : buf;
     if (strncmp(base, ".l2s.", 5) == 0) {
-        l2s_enable_core();
-        return l2s_rt_enabled();
+        int rc = l2s_enable_core();
+        result = rc < 0 ? rc : l2s_rt_enabled();
     }
-    return 0;
+done:
+    errno = saved_errno;
+    return result;
 }
 
 /*

@@ -210,6 +210,24 @@ sh tools/push-verified.sh       # 推送并在推后核对 hash
 那个去推 —— 脚本正确识别并拒绝）。
 
 
+## l2s 计数写回与升级边界
+
+生产 `.cnt` 后端在同一个父目录 fd 上串行化写入，把完整十进制计数写到同目录临时文件后再原子发布。取锁、既有计数的读写访问、写入或发布失败时，不原地截断旧计数。`unlink` 先删除客户名字才扣减；名字已删而记账失败时保留成功结果，不据失败值回收数据。首次建链不复用仍有中间层、数据文件或计数文件的代号。见 [计数后端](../src/l2s/l2s-count.c) 与 [故障回归](../test/RUN_L2S_COUNT.sh)。
+
+[`remove` 钩子](../src/runtime/preload.c#L7717) 使用库内 `lstat`/`unlink`/`rmdir` 实现，保留公开符号的 ABI。不要在这里改回调用公开符号：晚 `dlopen(RTLD_LOCAL)` 下，入口虽然来自本库，内部公开符号仍可能被已加载的 libc 抢占，导致别名被删除却没有经过 l2s 记账。
+
+- **升级前停止所有使用同一 l2s 存储的旧写入进程。** 新目录 `flock` 与旧 `.cnt` inode 上的 OFD 锁不相互协调；十进制格式保留不代表混版并发安全。
+- 计数发布是原子可见，不是跨文件事务或掉电持久化。发布前进程被杀可能留下临时文件；若它的子进程仍持有继承的目录 fd，锁可能延续到最后一个持有者退出。更新不会修补已经错计的旧 rootfs。
+- `[B16–B17](../test/test_l2s_rt.c#L1729-L2005)` 是真实文件系统限制见证：它们直接调用 runtime，所以在未串行化的底层 API 上仍可复现旧 rename/unlink 快照问题。生产 preload 入口新增[集中布局事务锁](../src/l2s/l2s-transaction.c)：`BXROOT_L2S_DIR` 为稳定绝对路径时，link/linkat、unlink/unlinkat（含 remove 的文件分支）以及 rename/renameat/renameat2 的相关操作区间统一持有固定 `.bxroot-l2s-transactions.lock` 的独立 `flock`；懒启用后在锁内重新解析参与路径，锁文件在首次成功获取时固定其 `(dev, ino)` 身份；之后缺失或替换会 fail-closed，锁文件不由 bxroot 删除，失败时集中布局 l2s 初始化失败关闭。目录必须由同一有效身份控制且不得被外部删除/替换锁文件。显式散落布局、不同 l2s_dir、绕过 preload 的 raw syscalls/外部写者不受保证；mkdir/rmdir/symlink 等不修改 l2s 元数据的命名空间钩子也不加入此锁，因此该保证仅适用于列出的协作 l2s 操作且不防其路径祖先被并发改名/替换；这不是跨文件系统原子事务、崩溃回滚或 Android 验收。进程内门闩使并发线程串行化并拒绝锁内重入；另一个线程发起 fork 时 atfork prepare 等待事务结束，子进程重置私有门闩。若**持锁的同一线程**在事务中调用 fork（包括信号处理器里 fork），atfork child 为避免复制半完成事务会以 127 失败退出；事务 hooks 不支持信号安全重入，也不支持在临界区内 fork。
+
+## ULX 信号掩码与退出诊断
+
+Linux `execve` 保留调用线程的信号掩码和待决信号；它重置的是被捕获信号的处理方式，不是信号掩码。ULX 交接时不再清空普通信号的掩码；原有的 `SIGSYS` 例外仍在跳转前处理。若外层启动器在进入 ULX 之前就改了掩码，ULX 不会重建它。用 [ULX 对照回归](../test/RUN_ULX_SIGMASK.sh) 比较同一探针经内核直接执行与经 ULX 交接后的阻塞位和待决位。
+
+[独立静态加载](../src/runtime/static_exec.c) 也保留普通阻塞位。非重叠装载只解除原有的 `SIGSYS` 例外；重叠 ET_EXEC 会临时保存并屏蔽信号，在确认其它目标映射范围空闲后拆除旧映像，再以原掩码重载目标。本地 [静态对照回归](../test/RUN_STATIC_SIGMASK.sh) 已实际执行固定地址 ET_EXEC 同址重装及外部映射冲突的安全拒绝/回滚，并覆盖空、阻塞、阻塞且待决三种信号状态；该证据不覆盖所有 syscall fault injection、真实 Android linker 或 APK 端到端。
+
+排查 PTC 时，分别记录直接子进程的退出状态、结果是否已结算、进程组清理是否仍在等待，以及相同 PID 的 Android 系统日志。普通信号在启动阶段被意外放开、Android 提前杀死子进程、以及 worker 已退出但清理误判，是三种不同故障；仅凭退出码或「执行中」不能定因。
+
 ## 与 PROROOT 对比的测量方法
 
 

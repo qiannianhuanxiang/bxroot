@@ -99,6 +99,7 @@ static const l2s_rt_ops OPS = {
 /* ------------------------------------------------------------------ */
 
 static char g_root[PATH_MAX];
+static struct stat g_root_identity;
 
 static void rm_tree(const char *path)
 {
@@ -114,8 +115,9 @@ static void rm_tree(const char *path)
             char c[PATH_MAX];
             if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
                 continue;
-            snprintf(c, sizeof(c), "%s/%s", path, e->d_name);
-            rm_tree(c);
+            int n = snprintf(c, sizeof(c), "%s/%s", path, e->d_name);
+            if (n >= 0 && (size_t)n < sizeof(c))
+                rm_tree(c);
         }
         closedir(d);
     }
@@ -124,12 +126,30 @@ static void rm_tree(const char *path)
 
 static void sandbox(const char *tag)
 {
-    { char tmpl[64]; snprintf(tmpl, sizeof tmpl, "integ-%s-%d", tag, (int)getpid()); char tb[PATH_MAX]; if (bx_tmppath(tb, sizeof tb, tmpl) != 0) { fputs("TMPDIR too long\n", stderr); exit(2); } snprintf(g_root, sizeof(g_root), "%s", tb); }
-    rm_tree(g_root);
-    if (mkdir(g_root, 0700) != 0) {
+    char tmpl[64];
+    int n = snprintf(tmpl, sizeof(tmpl), "integ-%s-XXXXXX", tag);
+    if (n < 0 || (size_t)n >= sizeof(tmpl) ||
+        bx_tmppath(g_root, sizeof(g_root), tmpl) != 0) {
+        fputs("fixture path too long\n", stderr);
+        exit(2);
+    }
+    if (mkdtemp(g_root) == NULL || lstat(g_root, &g_root_identity) != 0) {
         fprintf(stderr, "无法建沙箱 %s: %s\n", g_root, strerror(errno));
         exit(2);
     }
+}
+
+static void sandbox_drop(void)
+{
+    struct stat current;
+
+    if (lstat(g_root, &current) != 0 || !S_ISDIR(current.st_mode) ||
+        current.st_dev != g_root_identity.st_dev || current.st_ino != g_root_identity.st_ino ||
+        current.st_uid != g_root_identity.st_uid || (current.st_mode & 0777) != 0700) {
+        fputs("fixture directory changed; not cleaning it\n", stderr);
+        exit(2);
+    }
+    rm_tree(g_root);
 }
 
 static void sp(char *out, size_t n, const char *rel)
@@ -162,7 +182,11 @@ static l2s_config enable_both(fakeroot_state *fs)
     l2s_config cfg = L2S_CONFIG_DEFAULT;
     cfg.l2s_dir = NULL;
     cfg.scheme  = L2S_SCHEME_PROOT;
-    l2s_rt_init(&OPS, &cfg);
+    int rc = l2s_rt_init(&OPS, &cfg);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL: integration l2s initialization rc=%d\n", rc);
+        exit(2);
+    }
 
     fakeroot_state_init(fs);
     /* 启发式只在 st_uid == real_uid 时改写。真实属主随宿主变化
@@ -224,7 +248,7 @@ static void t_both_layers(void)
     CHECK(S_ISREG(st.st_mode));                    /* l2s 抹掉了 S_IFLNK */
 
     disable_both(&fs);
-    rm_tree(g_root);
+    sandbox_drop();
 }
 
 /* ================================================================== */
@@ -267,7 +291,7 @@ static void t_patch_order(void)
     CHECK_EQ_I(s1.st_mode, s2.st_mode);
 
     disable_both(&fs);
-    rm_tree(g_root);
+    sandbox_drop();
 }
 
 /* ================================================================== */
@@ -336,7 +360,7 @@ static void t_record_survives_move(void)
     CHECK(strcmp(buf, "body") == 0);
 
     disable_both(&fs);
-    rm_tree(g_root);
+    sandbox_drop();
 }
 
 /* ================================================================== */
@@ -374,7 +398,7 @@ static void t_independent_disable(void)
     CHECK(S_ISREG(st.st_mode));
 
     fakeroot_state_set_enabled(&fs, false);
-    rm_tree(g_root);
+    sandbox_drop();
 }
 
 /* ================================================================== */
@@ -410,7 +434,7 @@ static void t_all_off(void)
         CHECK_EQ_I(st.st_nlink, n0);
         CHECK_EQ_I(st.st_mode, m0);
     }
-    rm_tree(g_root);
+    sandbox_drop();
 }
 
 /* ================================================================== */
@@ -454,7 +478,7 @@ static void t_dpkg_flow(void)
     CHECK(S_ISREG(st.st_mode));   /* 客户不该看出这是符号链接 */
 
     disable_both(&fs);
-    rm_tree(g_root);
+    sandbox_drop();
 }
 
 /* ================================================================== */
@@ -516,7 +540,7 @@ static void t_init_order(void)
     fakeroot_patch_stat(&st, &fs);
     CHECK_EQ_I(st.st_uid, 2000);  /* 启发式失配：没改（静默失效） */
 
-    rm_tree(g_root);
+    sandbox_drop();
 }
 
 /* ================================================================== */

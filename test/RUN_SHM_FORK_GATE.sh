@@ -1,9 +1,22 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-W=$(mktemp -d "${TMPDIR:-/tmp}/bxroot-shm-fork-gate-XXXXXX") || exit 1
-cleanup(){ case "$W" in /*/bxroot-shm-fork-gate-*) [ -d "$W" ] && rm -rf -- "$W";; esac; }
-trap cleanup EXIT INT TERM
+[ "$(uname -m)" = aarch64 ] || { echo 'SKIP: SHM fork gate requires AArch64'; exit 2; }
+BASE=$(CDPATH= cd -P -- "${TMPDIR:-/tmp}" && pwd -P)
+umask 077
+W=$(mktemp -d "${BASE%/}/bxroot-shm-fork-gate-XXXXXX") || exit 1
+case "$W" in "${BASE%/}"/bxroot-shm-fork-gate-??????) ;; *) exit 2 ;; esac
+uid=$(id -u)
+cleanup() {
+    if [ ! -L "$W" ] && [ -d "$W" ] &&
+       [ "$(CDPATH= cd -P -- "$W" && pwd -P)" = "$W" ] &&
+       [ "$(stat -c '%a:%u' -- "$W")" = "700:$uid" ]; then
+        rm -rf -- "${W:?}"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 python3 - "$ROOT/src/runtime/sysvshm.c" "$W/sysvshm_gate_impl.c" <<'PY'
 import pathlib,sys
 s=pathlib.Path(sys.argv[1]).read_text()
@@ -19,4 +32,14 @@ pathlib.Path(sys.argv[2]).write_text(s)
 PY
 "${CC:-gcc}" -std=c11 -O1 -Wall -Wextra -Werror -pthread \
   -I"$ROOT/src/runtime" -I"$W" -o "$W/probe" "$ROOT/test/shm/probe_shm_fork_gate.c" || exit 1
-timeout --kill-after=5 45 "$W/probe"
+rc=0
+(cd "$W" && TMPDIR=. timeout --kill-after=5 45 ./probe) >"$W/output" 2>&1 || rc=$?
+cat "$W/output"
+[ "$rc" -eq 0 ] || { echo "FAIL: SHM fork gate probe rc=$rc" >&2; exit 1; }
+hits=$(grep -Fxc -- SHM_FORK_GATE_PASS "$W/output") || {
+    case $? in 1) hits=0 ;; *) hits=error ;; esac
+}
+[ "$hits" = 1 ] || {
+    echo "FAIL: SHM fork gate expected one 'SHM_FORK_GATE_PASS', got $hits" >&2
+    exit 1
+}

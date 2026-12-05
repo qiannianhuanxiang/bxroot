@@ -19,6 +19,14 @@ sh BUILD_RUNTIME.sh -O1
 
 `BUILD_RUNTIME.sh` 默认强制 `copyout=0` 和 `claim=0`。即使调用环境误带 gate 环境变量，默认构建也不会开启它们。`verified` profile 必须同时显式设置两个 gate 为 `1`，否则构建失败。默认 profile 保持历史 `build/libbxroot-runtime.so` 路径；verified 使用独立目录，不会互相覆盖。
 
+两个 profile 的元数据都包含 `runtime_sha256`。新版还记录实际链接成功的 `optimization`（`-O0`、`-O1` 或 `-O2`），而不是请求的起始优化等级；校验器允许旧元数据缺少该字段，但拒绝重复或不支持的值。分发或消费构建产物前，应核对元数据与同目录运行库的摘要一致。构建脚本通过输出目录的 `flock` 串行化两个文件的发布动作和脚本自身的 `clean`，但编译仍可并行。这只约束合作写者；两次重命名对读者不是原子事务，也不保证崩溃回滚。摘要不匹配就必须拒绝该组合，不能仅根据元数据判断能力已开启。
+
+```sh
+python3 tools/check-runtime-metadata.py --profile default build
+# 仅在单独构建过 verified 产物时：
+python3 tools/check-runtime-metadata.py --profile verified build/verified
+```
+
 ## 能力矩阵
 
 | 能力 | 默认版 | verified 版 | 当前证据 | 生产 APK 状态 |

@@ -40,6 +40,7 @@ case "$ARCH" in
             "$ROOT/src/host/enter-libc.c" -o "$W/bx-enter-native"
         echo 'RUN: native PIE helper actual exec integration (Linux interpreter)'
         "$W/probe" "$W/native" "$W/bx-enter-native" "$W/fake-tramp"
+        echo 'RESULT: PASS bx-enter static and native PIE'
         ;;
     *) echo 'SKIP: actual AArch64 native PIE needs AArch64 executor' ;;
 esac

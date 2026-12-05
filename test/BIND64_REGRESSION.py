@@ -11,12 +11,13 @@ launcher = (root / 'src/launcher/launcher.c').read_text()
 runtime = (root / 'src/runtime/preload.c').read_text()
 def between(s, a, b):
     return s[s.index(a):s.index(b, s.index(a))]
-parse = between(runtime, '/* config.h retains a legacy default;', '\n/*\n * ==================================================================')
+# Include the parser's preprocessor definitions as well as its functions.
+parse = between(runtime, 'static FILE *(*real_fopen64)', '\n/*\n * ==================================================================').split('\n', 1)[1]
 serialize = between(launcher, '    if (cfg.bind_count > 0) {', '\n    /*\n     * 硬链接模拟开关。')
 pos = runtime.index('    if (g_config.bind_count > 0)', runtime.index('static int translate_path(const char *path, char *out, size_t out_size) {'))
 end = runtime.index('\n    /*\n     * ★ /dev/shm', pos)
 lookup = runtime[pos:end]
-source = '#include "' + str(root / 'src/runtime/config.h') + '"\n#undef MAX_BINDS\n#define main unused_launcher_main\n#include "' + str(root / 'src/launcher/launcher.c') + '"\n#undef main\n#include <assert.h>\n#include "' + str(root / 'src/proc/proc.h') + '"\nbxroot_config_t g_config;\n' + parse
+source = '#include "' + str(root / 'src/runtime/config.h') + '"\n#define main unused_launcher_main\n#include "' + str(root / 'src/launcher/launcher.c') + '"\n#undef main\n#include <assert.h>\n#include "' + str(root / 'src/proc/proc.h') + '"\nbxroot_config_t g_config;\n' + parse
 source += '\nstatic int map_bind(const char *path, char *out, size_t out_size) {\n' + lookup + '\nreturn 0;\n}\n'
 prcfg_defs = between(runtime, '#define PRCFG_SIZE_MIN', '/* 裸系统调用')
 prcfg_helpers = between(runtime, 'static unsigned int prcfg_u32(', 'static void load_proroot_cfg(')

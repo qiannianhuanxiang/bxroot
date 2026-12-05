@@ -2,15 +2,15 @@
 #ifndef BXROOT_SESSION_H
 #define BXROOT_SESSION_H
 #include <stddef.h>
+#include "../bind-limits.h"
 #define BX_SESSION_PATH 4096
 #define BX_SESSION_MAX_KV 128
-#define BX_SESSION_MAX_BINDS 16
 #define BX_SESSION_MAX_BYTES (2u * 1024u * 1024u)
 typedef struct { char *name, *value; } bx_session_kv;
 typedef struct { char *host, *guest; unsigned ro; } bx_session_bind;
 typedef struct {
     bx_session_kv kv[BX_SESSION_MAX_KV];
-    bx_session_bind binds[BX_SESSION_MAX_BINDS];
+    bx_session_bind binds[MAX_BINDS];
     size_t nkv, nb;
 } bx_session;
 long bx_session_raw(long nr, long a, long b, long c, long d, long e, long f);
