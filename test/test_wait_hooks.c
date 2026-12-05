@@ -311,20 +311,23 @@ static void case_waitid_wnohang_empty(void)
 static void case_stopped_not_reaped(void)
 {
     pid_t p, rc;
-    int st = 0;
+    int st = 0, observed;
+    siginfo_t si = {0};
 
-    CASE("W8 ★停住的子进程（WUNTRACED）不得标 REAPED★");
+    CASE("W8 停止事件不是回收，即使 waitpid 的状态指针为 NULL");
     p = spawn_registered();
     if (p == 0) {
         /* 等父进程把它停下来，再退出 */
         for (;;) { pause(); }
     }
 
-    usleep(100000);
     kill_owned_child(p, SIGSTOP);
-    rc = p_waitpid(p, &st, WUNTRACED);
-    CHECK(rc == p, "waitpid(WUNTRACED) 返回子 pid（%d）", (int)rc);
-    CHECK(WIFSTOPPED(st), "状态是「已停止」而非退出");
+    do { observed = p_waitid(P_PID, (id_t)p, &si, WSTOPPED | WNOWAIT); }
+    while (observed == -1 && errno == EINTR);
+    CHECK(observed == 0 && si.si_pid == p && si.si_code == CLD_STOPPED &&
+          si.si_status == SIGSTOP, "先观察到停止，而非终止事件");
+    do { rc = p_waitpid(p, NULL, WUNTRACED); } while (rc == -1 && errno == EINTR);
+    CHECK(rc == p, "waitpid(NULL, WUNTRACED) 取得该子进程的停止报告（%d）", (int)rc);
     /*
      * 只停住没退出：还能被继续 wait。标 reaped 会让 kill 永久失效。
      */
@@ -337,63 +340,47 @@ static void case_stopped_not_reaped(void)
     CHECK(life_of(p) == PX_REAPED, "退出后才标 REAPED（%d）", life_of(p));
 }
 
+static int waitid_retry(idtype_t kind, id_t id, siginfo_t *info, int options)
+{
+    int rc;
+    do { rc = p_waitid(kind, id, info, options); } while (rc == -1 && errno == EINTR);
+    return rc;
+}
+
 static void case_wnowait_compat(void)
 {
     pid_t p, rc;
     int st = 0;
 
-    CASE("W9 WNOWAIT 兼容：本内核 wait4 不支持该位，剥掉转发");
+    CASE("W9 WNOWAIT 兼容：wait4 族剥掉该位再转发");
     p = spawn_registered();
     if (p == 0) { _exit(1); }
-
-    /*
-     * 说明：实测本容器内核（6.1.145-android14）对
-     *   wait4(…, WNOHANG|WNOWAIT, …) → EINVAL(22)
-     *   waitid(…, WEXITED|WNOHANG|WNOWAIT, …) → 正常（保留僵尸）
-     * 钩子对 wait4/waitpid/wait3 剥掉 WNOWAIT 再转发，于是这里拿到的是
-     * 「普通 wait」的结果（真的回收了），并据此标 REAPED —— 与内核实情
-     * 一致。若将来内核实现了 wait4 的 WNOWAIT，这一条会变成误标，
-     * 所以钩子里用的是调用方传进来的原始 options 判定（见 W10）。
-     */
-    usleep(100000);
-    rc = p_waitpid(p, &st, WNOHANG | WNOWAIT);
-    CHECK(rc == p, "带 WNOWAIT 的 waitpid 仍能回收（rc=%d，非 EINVAL）",
-          (int)rc);
-    CHECK(life_of(p) == PX_REAPED, "确实回收了 → 标 REAPED（%d）",
-          life_of(p));
+    do { rc = p_waitpid(p, &st, WNOWAIT); } while (rc == -1 && errno == EINTR);
+    CHECK(rc == p && WIFEXITED(st) && WEXITSTATUS(st) == 1,
+          "兼容调用返回实际退出状态（rc=%d）", (int)rc);
+    CHECK(life_of(p) == PX_REAPED, "实际消费终止事件后记账");
+    expect_kernel_reaped("waitpid WNOWAIT compatibility", p);
 }
 
 static void case_waitid_wnowait_keeps_live(void)
 {
     pid_t p;
     int rc;
-    siginfo_t si;
+    siginfo_t si = {0};
 
-    CASE("W10 ★waitid + WNOWAIT：内核保留僵尸 → 绝不能标 REAPED★");
+    CASE("W10 waitid + WNOWAIT：只观察终止状态，不回收");
     p = spawn_registered();
     if (p == 0) { _exit(2); }
-
-    usleep(200000);   /* 让子进程变成僵尸 */
-    memset(&si, 0, sizeof(si));
-    rc = p_waitid(P_PID, (id_t)p, &si, WEXITED | WNOHANG | WNOWAIT);
-    if (rc == 0 && si.si_pid == p) {
-        CHECK(1, "内核对 waitid 生效 WNOWAIT（si_pid=%d）", (int)si.si_pid);
-        CHECK(life_of(p) == PX_LIVE,
-              "★账本仍是 LIVE —— 僵尸还被内核保留，还能再 wait（%d）",
-              life_of(p));
-        /* 真的回收一次，确认它确实还在 */
-        memset(&si, 0, sizeof(si));
-        rc = p_waitid(P_PID, (id_t)p, &si, WEXITED | WNOHANG);
-        CHECK(rc == 0 && si.si_pid == p, "再 wait 一次仍拿得到（WNOWAIT 生效）");
-        CHECK(life_of(p) == PX_REAPED, "这次才标 REAPED（%d）", life_of(p));
-    } else {
-        /* 内核不支持 waitid 的 WNOWAIT：那第一次调用就已经回收了 */
-        CHECK(rc == 0 && si.si_pid == p,
-              "内核不支持 waitid+WNOWAIT（si_pid=%d, errno=%d），退化为直接回收",
-              (int)si.si_pid, errno);
-        CHECK(life_of(p) == PX_REAPED, "直接回收 → 标 REAPED（%d）",
-              life_of(p));
-    }
+    rc = waitid_retry(P_PID, (id_t)p, &si, WEXITED | WNOWAIT);
+    CHECK(rc == 0 && si.si_pid == p && si.si_code == CLD_EXITED && si.si_status == 2,
+          "观察到实际退出（rc=%d，si_pid=%d）", rc, (int)si.si_pid);
+    CHECK(life_of(p) == PX_LIVE, "WNOWAIT 后账本仍为 LIVE");
+    si = (siginfo_t){0};
+    rc = waitid_retry(P_PID, (id_t)p, &si, WEXITED);
+    CHECK(rc == 0 && si.si_pid == p && si.si_code == CLD_EXITED && si.si_status == 2,
+          "第二次等待消费同一退出事件");
+    CHECK(life_of(p) == PX_REAPED, "这次才标 REAPED");
+    expect_kernel_reaped("waitid WNOWAIT then consume", p);
 }
 
 static void case_echild(void)
@@ -436,6 +423,93 @@ static void case_ledger_drains(void)
     CHECK(p_ledger_reaped(g_l) >= 30,
           "REAPED 条目 ≥30（%zu），说明回收确实落在账本上",
           p_ledger_reaped(g_l));
+}
+
+/* The new fixtures exit on their own; no signal delivery is needed. */
+static void case_wait_null_status(int entry, const char *name)
+{
+    struct rusage ru = {0};
+    pid_t p, rc;
+
+    CASE(name);
+    p = spawn_registered();
+    if (p == 0) _exit(31);
+    CHECK(life_of(p) == PX_LIVE, "自然退出子进程已登记为 LIVE");
+    do {
+        switch (entry) {
+        case 0: rc = p_waitpid(p, NULL, 0); break;
+        case 1: rc = p_wait4(p, NULL, 0, &ru); break;
+        default: rc = p_wait3(NULL, 0, &ru); break;
+        }
+    } while (rc == -1 && errno == EINTR);
+    CHECK(rc == p, "丢弃退出状态仍返回实际子 PID（rc=%d，期望 %d）", (int)rc, (int)p);
+    CHECK(life_of(p) == PX_REAPED, "空状态指针：账本已标 REAPED（%d）", life_of(p));
+    expect_kernel_reaped("wait(NULL)", p);
+}
+
+static void case_waitid_selector(idtype_t kind, id_t id, const char *name)
+{
+    pid_t p;
+    int rc;
+    siginfo_t info = {0};
+
+    CASE(name);
+    p = spawn_registered();
+    if (p == 0) _exit(32);
+    CHECK(id != (id_t)p && life_of(p) == PX_LIVE,
+          "选择参数与子 PID 不同，子进程已登记（id=%u，pid=%d）", (unsigned int)id, (int)p);
+    rc = waitid_retry(kind, id, &info, WEXITED | WNOWAIT);
+    CHECK(rc == 0 && info.si_pid == p && info.si_code == CLD_EXITED && info.si_status == 32,
+          "WNOWAIT 观察到实际子进程的退出（rc=%d，si_pid=%d）", rc, (int)info.si_pid);
+    CHECK(life_of(p) == PX_LIVE, "只观察终止状态不改账本");
+    info = (siginfo_t){0};
+    rc = waitid_retry(kind, id, &info, WEXITED);
+    CHECK(rc == 0 && info.si_pid == p && info.si_code == CLD_EXITED && info.si_status == 32,
+          "随后仍可消费同一子进程的退出（rc=%d，si_pid=%d）", rc, (int)info.si_pid);
+    CHECK(life_of(p) == PX_REAPED, "消费后标实际 si_pid 为 REAPED（%d）", life_of(p));
+    expect_kernel_reaped("waitid selector", p);
+}
+
+static void case_wait_no_report(void)
+{
+    int gate[2], rc;
+    pid_t p, waited;
+    siginfo_t info = {0};
+
+    CASE("W18 私有管道保持子进程存活：WNOHANG 无报告不记账");
+    if (pipe(gate) == -1) { perror("pipe for WNOHANG"); exit(1); }
+    p = spawn_registered();
+    if (p == 0) {
+        char byte;
+        ssize_t n;
+        close(gate[1]);
+        do { n = read(gate[0], &byte, 1); } while (n < 0 && errno == EINTR);
+        close(gate[0]);
+        _exit(n == 0 ? 33 : 34);
+    }
+    close(gate[0]);
+    /* Neither a wait error nor a no-event result may consume stale info. */
+    info.si_signo = SIGCHLD;
+    info.si_pid = p;
+    info.si_code = CLD_EXITED;
+    rc = waitid_retry(P_PID, (id_t)p, &info, WNOHANG);
+    CHECK(rc == -1 && errno == EINVAL, "缺少事件选项仍返回 EINVAL");
+    CHECK(life_of(p) == PX_LIVE, "等待失败不使用旧 siginfo 记账");
+    info.si_signo = SIGCHLD;
+    info.si_pid = p;
+    info.si_code = CLD_EXITED;
+    rc = waitid_retry(P_ALL, 0, &info, WEXITED | WNOHANG);
+    CHECK(rc == 0 && info.si_pid == 0, "有子进程但无事件（rc=%d，si_pid=%d）", rc, (int)info.si_pid);
+    CHECK(life_of(p) == PX_LIVE, "waitid 无报告不误标");
+    do { waited = p_waitpid(p, NULL, WNOHANG); } while (waited == -1 && errno == EINTR);
+    CHECK(waited == 0 && life_of(p) == PX_LIVE, "空状态 WNOHANG 也不误标");
+    close(gate[1]);
+    info = (siginfo_t){0};
+    rc = waitid_retry(P_PID, (id_t)p, &info, WEXITED);
+    CHECK(rc == 0 && info.si_pid == p && info.si_code == CLD_EXITED && info.si_status == 33,
+          "关管道后子进程自然退出并被回收");
+    CHECK(life_of(p) == PX_REAPED, "只有消费终止事件才改账本");
+    expect_kernel_reaped("pipe-gated WNOHANG", p);
 }
 
 /* ---------------- 入口 ---------------- */
@@ -540,6 +614,13 @@ static int run_all(void)
     case_waitid_wnowait_keeps_live();
     case_echild();
     case_ledger_drains();
+    case_wait_null_status(0, "W13 waitpid(NULL)：实际回收后更新账本");
+    case_wait_null_status(1, "W14 wait4(NULL)：实际回收后更新账本");
+    case_wait_null_status(2, "W15 wait3(NULL)：实际回收后更新账本");
+    case_waitid_selector(P_ALL, 0, "W16 waitid(P_ALL)：按实际 si_pid 记账");
+    case_waitid_selector(P_PGID, (id_t)getpgrp(),
+                         "W17 waitid(P_PGID)：记子 PID，不记组 ID");
+    case_wait_no_report();
 
     printf("\n----------------------------------------\n");
     printf("cases:  %d  (%d failed)\n", g_cases, g_failed);

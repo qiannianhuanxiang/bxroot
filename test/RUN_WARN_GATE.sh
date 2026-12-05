@@ -77,12 +77,16 @@ command -v "$CC" >/dev/null 2>&1 || { echo "❌ 找不到编译器 $CC"; exit 2;
 
 # proc.c 的编译单元位置（与 BUILD_RUNTIME.sh 保持同一套回退逻辑）
 PROC_DIR=""
-if [ -n "${BXROOT_PROC_DIR:-}" ] && [ -f "$BXROOT_PROC_DIR/proc.c" ]; then
+if [ -n "${BXROOT_PROC_DIR:-}" ]; then
     PROC_DIR="$BXROOT_PROC_DIR"
 elif [ -f "src/proc/proc.c" ]; then
     PROC_DIR="src/proc"
 elif [ -f "../proc/proc.c" ]; then
     PROC_DIR="../proc"
+fi
+if [ -z "$PROC_DIR" ] || [ ! -f "$PROC_DIR/proc.c" ]; then
+    echo "❌ 缺少必需编译单元: ${PROC_DIR:-src/proc}/proc.c" >&2
+    exit 2
 fi
 
 # ---------------------------------------------------------------------
@@ -119,6 +123,8 @@ src/runtime/livepatch.c
 src/runtime/fakeroot.c
 src/l2s/l2s.c
 src/l2s/l2s-runtime.c
+src/l2s/l2s-count.c
+src/l2s/l2s-transaction.c
 src/launcher/launcher.c
 src/bridge/bridge.c
 src/stub-loader/stub-loader.c
@@ -163,7 +169,14 @@ fi
 #
 # 教训：新增任何参与构建的 .c 都必须同时加进这个清单。清单与 Makefile
 # 的 TARGETS/BUILD_RUNTIME.sh 的源文件列表应保持一一对应。
-[ -n "$PROC_DIR" ] && UNITS="$UNITS $PROC_DIR/proc.c"
+# Keep proc.c out of the whitespace-delimited list: overrides may contain spaces.
+set -- $UNITS "$PROC_DIR/proc.c"
+for unit do
+    if [ ! -f "$unit" ]; then
+        echo "❌ 缺少必需编译单元: $unit" >&2
+        exit 2
+    fi
+done
 
 # ---------------------------------------------------------------------
 # ★ 覆盖面自检：清单必须覆盖构建真正编译的每一个 .c ★
@@ -195,9 +208,15 @@ if [ "$(uname -m)" = aarch64 ]; then
     ARCH_ONLY_UNITS=""   # on AArch64 they are already inside UNITS
 fi
 UNITS_NORM=$(printf '%s' "$UNITS" | tr '\n' ' ')
-UNITS_NORM="$UNITS_NORM $ARCH_ONLY_UNITS"
+UNITS_NORM="$UNITS_NORM $ARCH_ONLY_UNITS src/proc/proc.c"
 MISSING=""
 for c in $BUILT_CS; do
+    # This Make prerequisite is an included implementation, not a standalone
+    # compile unit. The already-checked static_exec.c compiles its contents.
+    if [ "$c" = src/runtime/seccomp_fallback.c ] &&
+       grep -Eq '^[[:space:]]*#[[:space:]]*include[[:space:]]+"seccomp_fallback\.c"' src/runtime/static_exec.c; then
+        continue
+    fi
     # 注意 src/preload.c 与 src/config.h 是**不参与构建**的死文件
     # （见 src/遗留文件说明.md），它们不会出现在 Makefile/BUILD_RUNTIME.sh
     # 的源文件列表里，所以上面这条 grep 天然不会把它们抽进来。
@@ -214,21 +233,96 @@ if [ -n "$MISSING" ]; then
     exit 1
 fi
 
-echo "== bxroot 编译告警门禁 =="
-echo "   编译器 : $CC ($("$CC" -dumpversion 2>/dev/null))"
-echo "   警告集 : $WARN"
-echo "   proc.c : ${PROC_DIR:-<未找到，将跳过>}"
+# Evaluate only logical shell command blocks formed by backslash continuation;
+# comments/dead references elsewhere must not hide a missing link object.
+L2S_DEP_AWK='
+function inspect(    needs, has_txn) {
+    needs = index(block, "src/l2s/l2s-runtime.c") &&
+            index(block, "src/l2s/l2s-count.c")
+    has_txn = index(block, "src/l2s/l2s-transaction.c")
+    if (needs && !has_txn) missing = 1
+    block = ""
+}
+/^[[:space:]]*#/ {
+    if (block != "") inspect()
+    next
+}
+{
+    line = $0
+    if (line ~ /^[[:space:]]*$/ && block == "") next
+    sub(/[[:space:]]+$/, "", line)
+    continued = (line ~ /\\$/)
+    if (continued) sub(/\\$/, "", line)
+    block = block " " line
+    if (!continued) inspect()
+}
+END {
+    if (block != "") inspect()
+    exit (missing ? 0 : 1)
+}'
+missing_l2s_transaction() {
+    if [ "$#" -gt 0 ]; then
+        awk "$L2S_DEP_AWK" "$1"
+    else
+        awk "$L2S_DEP_AWK"
+    fi
+}
+if ! printf '%s\n' 'gcc -c src/l2s/l2s-runtime.c \' ' src/l2s/l2s-count.c' | missing_l2s_transaction; then
+    echo "❌ command-block dependency checker failed missing-transaction positive control"
+    exit 1
+fi
+if printf '%s\n' 'gcc -c src/l2s/l2s-count.c' | missing_l2s_transaction ||
+   printf '%s\n' 'gcc -c src/l2s/l2s-runtime.c \' ' src/l2s/l2s-count.c \' ' src/l2s/l2s-transaction.c' | missing_l2s_transaction ||
+   printf '%s\n' 'gcc -c src/l2s/l2s-runtime.c \' '# unrelated comment' 'gcc -c src/l2s/l2s-count.c' | missing_l2s_transaction; then
+    echo "❌ command-block dependency checker failed valid-list negative control"
+    exit 1
+fi
+for runner in test/RUN_D3_FIXUP.sh test/RUN_REALPATH_FIXUP.sh \
+              test/RUN_RAW_SYSCALL.sh test/RUN_PROC_FD.sh test/RUN_PTR_SAFETY.sh; do
+    if [ -f "$runner" ] && missing_l2s_transaction "$runner"; then
+        echo "❌ $runner has an l2s runtime/count command missing transaction.c"
+        exit 1
+    fi
+done
 
 TOTAL=0
 FAILED=""
 CHECKED=0
+COMPILE_FAILED=0
 # 因 ICE 耗尽而**未被检查**的单元（见下方重试循环的注释）。
 # 与 FAILED 分开统计：ICE 是环境噪声，不是代码缺陷，不该让门禁变红；
 # 但也必须显式报出来，否则就成了新的"静默跳过"。
 SKIPPED=""
 
-for f in $UNITS; do
-    [ -f "$f" ] || continue
+# Set up diagnostics before invoking any compiler. A scratch-path failure is
+# an environment error, not a compiler or source failure.
+WARN_BASE=${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}}
+if ! mkdir -p -- "$WARN_BASE"; then
+    echo "❌ 无法创建告警诊断目录: $WARN_BASE" >&2
+    exit 2
+fi
+if ! WARN_LOG=$(mktemp -- "$WARN_BASE/bxroot-warn.XXXXXX"); then
+    echo "❌ 无法创建告警诊断文件: $WARN_BASE" >&2
+    exit 2
+fi
+trap 'rm -f -- "$WARN_LOG"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if version=$(timeout --kill-after=2s 5s "$CC" -dumpversion 2>"$WARN_LOG"); then
+    :
+else
+    rc=$?
+    cat "$WARN_LOG" >&2
+    echo "❌ 无法查询编译器版本（rc=$rc）" >&2
+    exit 2
+fi
+echo "== bxroot 编译告警门禁 =="
+echo "   编译器 : $CC ($version)"
+echo "   警告集 : $WARN"
+echo "   proc.c : $PROC_DIR"
+
+for f do
 
     # ★ CHECKED 必须在**编译成功之后**才自增 ★
     #
@@ -279,43 +373,48 @@ for f in $UNITS; do
     rc=1
     i=1
     ICE=0
-    # Scratch file for this compile.
-    #
-    # Honours TMPDIR and falls back to a cache dir, because /tmp is not
-    # writable on every supported host (Termux: drwxrwx--x shell). With a
-    # hard-coded /tmp the redirect failed, the log stayed empty, and the
-    # gate then reported "not a warning, a real error" -- misdiagnosing a
-    # missing scratch file as a compile failure.
-    WARN_LOG="${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/bxroot-warn-$$.txt"
-    mkdir -p "$(dirname "$WARN_LOG")" 2>/dev/null || true
     while [ "$i" -le 10 ]; do
         # shellcheck disable=SC2086
-        "$CC" $BASE $EXTRA -O1 -I"${PROC_DIR:-.}" $DEFS -c -o /dev/null "$f" \
+        timeout --kill-after=2s 60s "$CC" $BASE $EXTRA -O1 -I"${PROC_DIR:-.}" $DEFS -c -o /dev/null "$f" \
             >/dev/null 2>"$WARN_LOG"
         rc=$?
-        grep -q 'internal compiler error' "$WARN_LOG" || break
-        ICE=1
-        i=$((i + 1))
+        ICE=0
+        [ "$rc" -eq 0 ] && break
+        case "$rc" in
+            124|137)
+                echo "❌ $f —— 编译超时或被终止（rc=$rc）" >&2
+                exit "$rc"
+                ;;
+        esac
+        ice_rc=0
+        grep -q 'internal compiler error' "$WARN_LOG" || ice_rc=$?
+        case "$ice_rc" in
+            0) ICE=1; i=$((i + 1)) ;;
+            1) break ;;
+            *) echo "❌ 无法读取编译器诊断: $WARN_LOG" >&2; exit 1 ;;
+        esac
     done
 
-    if [ "$rc" -ne 0 ] && ! grep -q 'warning:' "$WARN_LOG" 2>/dev/null; then
+    # A failed compiler invocation is never a warning-only success. Only the
+    # current attempt's diagnosed ICE can justify another attempt/incomplete.
+    if [ "$rc" -ne 0 ]; then
         # ★ 区分"ICE 耗尽"与"真错误" ★
         #
         # 两者的处置完全不同：真错误要改代码，ICE 耗尽只说明这次运气差
         # （重跑即可），且**不能算作告警门禁失败** —— 那会把一个环境噪声
         # 报成代码缺陷。但也不能静默放过：ICE 耗尽意味着这个编译单元
         # 这一轮**没被检查到**，必须显式说出来，否则门禁又在"静默跳过"。
-        if [ "$ICE" = 1 ]; then
+        if [ "$ICE" = 1 ] && [ "$i" -gt 10 ]; then
             echo "⚠️  $f —— 10 次重试均遇 gcc ICE（环境问题，非代码缺陷）"
             echo "     该单元本轮**未被检查**。重跑本脚本即可；"
             echo "     若持续复现，说明 ICE 命中率异常高，需单独排查。"
             SKIPPED="$SKIPPED $f"
             continue
         fi
-        CHECKED=$((CHECKED + 1))
-        echo "❌ $f —— 编译失败（非告警，是真错误）"
+        echo "❌ $f —— 编译失败（退出码 $rc，非 ICE）"
         head -20 "$WARN_LOG" | sed 's/^/     /'
         FAILED="$FAILED $f"
+        COMPILE_FAILED=1
         TOTAL=$((TOTAL + 1))
         continue
     fi
@@ -339,15 +438,15 @@ for f in $UNITS; do
     # 过滤规则：匹配 `file:line:col: warning:` 形式（代码位置前缀）。
     # 这样 `gcc: warning:` / `clang: warning:` 没有行号列号，自然被排除。
     CODE_WARN_RE='^[A-Za-z0-9_./-]+:[0-9]+:[0-9]+: warning:'
-    n=$(grep -cE "$CODE_WARN_RE" "$WARN_LOG" 2>/dev/null)
-    n=${n:-0}
-    # grep -c 在无匹配时输出 "0" 但退出码非零，用 printf 归一化
-    n=$(printf '%s' "$n" | head -1)
-
-    # 工具链告警单独计数，报告但不判失败：它是环境属性，不是代码缺陷。
-    tool_n=$(grep 'warning:' "$WARN_LOG" 2>/dev/null | grep -vcE "$CODE_WARN_RE")
-    tool_n=${tool_n:-0}
-    [ -n "$tool_n" ] || tool_n=0
+    counts=$(awk -v code="$CODE_WARN_RE" '
+        /warning:/ { if ($0 ~ code) source++; else tool++ }
+        END { printf "%d %d\n", source, tool }
+    ' "$WARN_LOG") || {
+        echo "❌ 无法读取告警诊断: $WARN_LOG" >&2
+        exit 1
+    }
+    n=${counts% *}
+    tool_n=${counts#* }
 
     if [ "$n" -gt 0 ]; then
         printf '⚠️  %-34s %s 条告警\n' "$f" "$n"
@@ -367,9 +466,11 @@ for f in $UNITS; do
     fi
 done
 
-rm -f "$WARN_LOG"
-
 echo "---------------------------------------------------------------------"
+if [ "$COMPILE_FAILED" -eq 1 ]; then
+    echo "❌ 一个或多个编译单元发生真实编译失败"
+    exit 1
+fi
 if [ "$CHECKED" -eq 0 ]; then
     echo "❌ 一个源文件都没检查到 —— 脚本可能跑错了目录"
     exit 2

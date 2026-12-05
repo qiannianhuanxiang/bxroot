@@ -18,10 +18,38 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Install native compiler and static libc
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bxroot-native-ci-results"
+          (
+            set -e
+            sudo apt-get update
+            sudo apt-get install -y gcc libc6-dev binutils python3 util-linux
+          ) 2>&1 | tee "$RUNNER_TEMP/bxroot-native-ci-results/toolchain.log"
+        timeout-minutes: 10
       - name: Native compile and syntax checks
-        run: BXROOT_NATIVE_CI_OUTPUT="$RUNNER_TEMP/bxroot-native-ci-results" sh test/RUN_NATIVE_CI.sh --compile-only
+        shell: bash
+        run: |
+          export BXROOT_NATIVE_CI_OUTPUT="$RUNNER_TEMP/bxroot-native-ci-results"
+          sh test/RUN_NATIVE_CI.sh --compile-only 2>&1 | tee "$BXROOT_NATIVE_CI_OUTPUT/compile.log"
+      - name: Runner guard and status self-tests
+        shell: bash
+        run: |
+          python3 test/test_preload_runner_guard.py 2>&1 | tee "$RUNNER_TEMP/bxroot-native-ci-results/preload-runner-guard-selftest.log"
+          python3 test/test_l2s_full_runner.py 2>&1 | tee "$RUNNER_TEMP/bxroot-native-ci-results/l2s-full-runner-selftest.log"
+          python3 test/test_l2s_mock_runner.py 2>&1 | tee "$RUNNER_TEMP/bxroot-native-ci-results/l2s-mock-runner-selftest.log"
+          python3 test/test_l2s_lazy_contract.py 2>&1 | tee "$RUNNER_TEMP/bxroot-native-ci-results/l2s-lazy-contract.log"
+          python3 test/test_l2s_runtime_exports.py 2>&1 | tee "$RUNNER_TEMP/bxroot-native-ci-results/l2s-runtime-exports-selftest.log"
+          python3 test/test_verified_build_paths.py 2>&1 | tee "$RUNNER_TEMP/bxroot-native-ci-results/verified-build-path-selftest.log"
+          python3 test/test_runner_ledgers.py 2>&1 | tee "$RUNNER_TEMP/bxroot-native-ci-results/runner-ledgers-selftest.log"
+          python3 test/test_static_shm_runners.py 2>&1 | tee "$RUNNER_TEMP/bxroot-native-ci-results/static-shm-runner-selftest.log"
+        timeout-minutes: 3
       - name: Native l2s, SHM and process regression
-        run: BXROOT_NATIVE_CI_OUTPUT="$RUNNER_TEMP/bxroot-native-ci-results" sh test/RUN_NATIVE_CI.sh run
+        shell: bash
+        run: |
+          export BXROOT_NATIVE_CI_OUTPUT="$RUNNER_TEMP/bxroot-native-ci-results"
+          sh test/RUN_NATIVE_CI.sh run 2>&1 | tee "$BXROOT_NATIVE_CI_OUTPUT/run.log"
       - name: Preserve test evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -31,5 +59,6 @@ jobs:
             ${{ runner.temp }}/bxroot-native-ci-results/**/*.log
             ${{ runner.temp }}/bxroot-native-ci-results/**/results.txt
             ${{ runner.temp }}/bxroot-native-ci-results/**/metadata.txt
+            ${{ runner.temp }}/bxroot-native-ci-results/**/runtime-build-metadata.txt
           if-no-files-found: warn
           retention-days: 7

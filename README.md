@@ -392,15 +392,21 @@ Node 全部 `ENOENT`。
 ## 测试
 
 ```sh
-sh test/RUN_ALL.sh --quick      # 主回归（35 项，一键全跑；本容器内 2 项按环境 SKIP）
+sh test/RUN_RUNNER_SELFTEST.sh # 合成自测：拦截未审查探针，验证结果分类
+sh test/RUN_ALL.sh --quick     # 主回归，复用产物；存在 BLOCKED 时非零退出
 ```
 
-分项：
+需要独立隔离的审计不应直接在共享环境运行，见 [运行器安全边界](docs/TEST-runner-isolation.md)和[隔离审计入口](docs/TEST-isolated-audits.md)。下列分项须满足各脚本的运行前提：
 
 ```sh
 sh test/RUN_TESTS.sh            # 纯逻辑（不需真机）
 sh test/RUN_CONCUR.sh           # fakeroot 账本多线程并发（8线程×400键）
 sh test/RUN_L2S_E2E.sh          # l2s 端到端（对照官方）
+sh test/RUN_L2S_COUNT.sh        # 生产计数后端：故障注入、发布前退出、四进程并发
+sh test/RUN_ULX_SIGMASK.sh      # 原生 ARM64 Linux：ULX 与内核 exec 的信号掩码对照
+sh test/RUN_STATIC_SIGMASK.sh   # 独立静态加载的信号掩码、待决信号与内核对照
+sh test/RUN_WAIT_TESTS.sh       # 已构建 runtime 的 wait 钩子、内核回收与账本对照
+sh test/RUN_PROC_BOUNDARIES.sh --pressure  # 注入扩容失败，验证账本淘汰不自锁
 sh test/RUN_ID_SYSCALL.sh       # 身份 syscall（47 用例）
 sh test/RUN_DL_TESTS.sh         # dl 家族契约
 sh test/RUN_SYSTEM_POPEN.sh     # system/popen 子进程
@@ -411,7 +417,6 @@ sh test/RUN_WARN_GATE.sh        # 编译零告警门禁
 sh test/RUN_CLI_COMPAT.sh       # proot CLI 语义（38 项）
 sh test/RUN_UPSTREAM_CLI.sh     # 上游选项表全覆盖（35 项）
 sh test/RUN_PATH_FORMS.sh       # 路径形态（裸相对名/dirfd+相对/…）
-sh test/RUN_SYSCALL_TABLE_AUDIT.sh  # 路径参数表实测审计（裸 svc 逐号对内核）
 sh test/RUN_RAW_SYSCALL.sh      # 非 Android 透传开关
 sh test/RUN_REALPATH_FIXUP.sh   # realpath 返回值反向翻译
 sh test/RUN_D3_FIXUP.sh         # /proc 泄漏反向翻译
@@ -494,10 +499,10 @@ bash issue-regression-test.sh   # 上游 24 issue 的 25 用例回归
 
 ```sh
 sh test/RUN_WARN_GATE.sh        # 编译零告警门禁
-sh test/RUN_ALL.sh --quick      # 主回归（复用已有产物，不重新编译）
+sh test/RUN_RUNNER_SELFTEST.sh  # 运行器护栏与分类，不执行真实审计
 ```
 
-GitHub Actions：`ci.yml`（build / 全量回归 / 告警门禁）与 `native-arm64.yml`（`ubuntu-24.04-arm` 原生 ARM64 回归，只读权限，PR 与手动触发）。CI 判红只看退出码，不看项数。
+GitHub Actions：[普通构建与回归](.github/workflows/ci.yml) 和 [原生 ARM64 回归](.github/workflows/native-arm64.yml) 是两条入口。后者在 `ubuntu-24.04-arm` 分开记录编译与执行结果，并验证退出码和探针的精确完成标记；本地 `--compile-only` 不替代原生执行。见 [原生验证说明](docs/TEST-native-ci.md)。
 
 在 Termux 原生环境复核 SHM / l2s：`test/RUN_TERMUX_NATIVE.sh`（须在原生 Termux 执行，脚本会拒绝 PRoot 或被 ptrace 的进程）。
 

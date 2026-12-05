@@ -34,9 +34,17 @@ elif [ -f "$ROOT/src/proc/proc.h" ]; then
 else
     PROC_DIR="$(cd "$ROOT/../proc" 2>/dev/null && pwd)"
 fi
-W=$(mktemp -d "${TMPDIR:-/tmp}/bxroot-wait-XXXXXX") || exit 1
+BASE=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P) || exit 1
+W=$(mktemp -d "${BASE%/}/bxroot-wait-XXXXXX") || exit 1
+private_workdir() {
+    case "$W" in "${BASE%/}"/bxroot-wait-??????) ;; *) return 1 ;; esac
+    [ ! -L "$W" ] && [ -d "$W" ] && [ "$(CDPATH= cd -- "$W" && pwd -P)" = "$W" ]
+}
+private_workdir || exit 1
 cleanup() {
-    case "$W" in /*/bxroot-wait-*) [ -d "$W" ] && rm -rf -- "$W" ;; esac
+    if private_workdir; then
+        rm -rf -- "${W:?}"
+    fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -68,7 +76,7 @@ retry_build() {
         i=$((i + 1))
     done
     echo "   持续 ICE，退回 -O0"
-    gcc "$@" -O0 -o "$OUT" 2>"$LOG" || { cat "$LOG"; return 1; }
+    gcc "$@" -O0 2>"$LOG" || { cat "$LOG"; return 1; }
 }
 
 echo "== 构建 =="
@@ -90,7 +98,7 @@ if [ "$RC" -ne 0 ]; then
     cat "$W/runtime.err" >&2
     echo "❌ wait driver rc=$RC"
     RC=1
-elif [ "$(grep -c '^RESULT: PASS$' "$W/result.log")" -ne 1 ]; then
+elif ! pass_hits=$(grep -Fxc 'RESULT: PASS' "$W/result.log") || [ "$pass_hits" != 1 ]; then
     echo "❌ 缺少唯一 PASS 完成标记"
     RC=1
 fi

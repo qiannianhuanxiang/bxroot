@@ -39,6 +39,7 @@
  */
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -122,26 +123,66 @@ static const l2s_rt_ops OPS = {
 /* ------------------------------------------------------------------ */
 
 static char g_dir[512];
+static struct stat g_dir_identity;
 
 static void sandbox_make(const char *tag)
 {
-    snprintf(g_dir, sizeof(g_dir), "./.l2s-entry-%s-%ld", tag, (long)getpid());
-    (void)rmdir(g_dir);
-    if (mkdir(g_dir, 0700) != 0) {
-        printf("   （无法创建沙箱 %s，跳过）\n", g_dir);
-        g_dir[0] = '\0';
+    int n = snprintf(g_dir, sizeof(g_dir), "./.l2s-entry-%s-XXXXXX", tag);
+    if (n < 0 || (size_t)n >= sizeof(g_dir) || mkdtemp(g_dir) == NULL ||
+        lstat(g_dir, &g_dir_identity) != 0) {
+        fprintf(stderr, "FAIL: cannot create private l2s entrypoint fixture\n");
+        exit(1);
     }
 }
 
 static void sandbox_drop(void)
 {
-    char cmd[600];
+    struct stat st;
+    int fd = open(g_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 || fstat(fd, &st) != 0 || st.st_dev != g_dir_identity.st_dev ||
+        st.st_ino != g_dir_identity.st_ino || st.st_uid != getuid() ||
+        (st.st_mode & 0777) != 0700) {
+        if (fd >= 0) close(fd);
+        fprintf(stderr, "FAIL: l2s entrypoint fixture directory changed\n");
+        exit(1);
+    }
+    DIR *dir = fdopendir(fd);
+    if (dir == NULL) {
+        close(fd);
+        perror("fdopendir fixture");
+        exit(1);
+    }
+    int failed = 0;
+    struct dirent *entry;
+    for (;;) {
+        errno = 0;
+        entry = readdir(dir);
+        if (entry == NULL) { failed |= errno != 0; break; }
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+            continue;
+        /* Flat fixture only. Never follow a symlink or recurse into a directory. */
+        if (unlinkat(fd, entry->d_name, 0) != 0)
+            failed = 1;
+    }
+    if (closedir(dir) != 0)
+        failed = 1;
+    if (!failed && (lstat(g_dir, &st) != 0 || st.st_dev != g_dir_identity.st_dev ||
+                    st.st_ino != g_dir_identity.st_ino || rmdir(g_dir) != 0))
+        failed = 1;
+    if (failed) {
+        fprintf(stderr, "FAIL: cannot clean private l2s entrypoint fixture\n");
+        exit(1);
+    }
+    g_dir[0] = '\0';
+}
 
-    if (g_dir[0] == '\0')
-        return;
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
-    if (system(cmd) != 0) {
-        /* 清理失败不影响判据 */
+static void require_l2s_init(const l2s_config *cfg)
+{
+    int rc = l2s_rt_init(&OPS, cfg);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL: entrypoint fixture initialization rc=%d\n", rc);
+        sandbox_drop();
+        exit(1);
     }
 }
 
@@ -202,7 +243,7 @@ static void t_scheme_invariant(void)
         cfg.l2s_dir = NULL;
         cfg.scheme  = schemes[i];
 
-        CHECK(l2s_rt_init(&OPS, &cfg) == 0, "l2s_rt_init 应成功");
+        require_l2s_init(&cfg);
         l2s_rt_reset_stats();
 
         CHECK(l2s_rt_link(a, b) == 0, "scheme=%d 时 link 应被接管",
@@ -254,7 +295,7 @@ static void t_statx_mode_masked(void)
     char a[600], b[600];
     unsigned int nlink = 0;
     unsigned int mask  = 0x00000200u;   /* STATX_NLINK */
-    unsigned int mode;
+    uint16_t mode;
 
     CASE("T2 statx 补丁抹掉 S_IFLNK，且 nlink 正确");
     sandbox_make("statx");
@@ -266,7 +307,7 @@ static void t_statx_mode_masked(void)
 
     cfg.l2s_dir = NULL;
     cfg.scheme  = L2S_SCHEME_PROOT;
-    CHECK(l2s_rt_init(&OPS, &cfg) == 0, "l2s_rt_init 应成功");
+    require_l2s_init(&cfg);
     l2s_rt_reset_stats();
     CHECK(l2s_rt_link(a, b) == 0, "link 应被接管");
 
@@ -315,7 +356,7 @@ static void t_no_false_positive(void)
 
     cfg.l2s_dir = NULL;
     cfg.scheme  = L2S_SCHEME_PROOT;
-    CHECK(l2s_rt_init(&OPS, &cfg) == 0, "l2s_rt_init 应成功");
+    require_l2s_init(&cfg);
     l2s_rt_reset_stats();
 
     /* 1) 普通文件：nlink 必须保持 1，mode 保持 S_IFREG */

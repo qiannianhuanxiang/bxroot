@@ -232,6 +232,19 @@ static ino_t g_shm_ino;
 static uid_t g_shm_owner; /* directory owner snapshot; no getuid in handler */
 static unsigned long g_shm_pagesize = 4096;
 
+/* All accepted backing directories must be private and traversable by owner. */
+static int shm_dir_is_usable(const struct stat *st)
+{
+    return S_ISDIR(st->st_mode) && (st->st_mode & 0077) == 0 &&
+           (st->st_mode & 0700) == 0700;
+}
+
+static int shm_dir_matches_anchor(const struct stat *st)
+{
+    return shm_dir_is_usable(st) && st->st_dev == g_shm_dev &&
+           st->st_ino == g_shm_ino && st->st_uid == g_shm_owner;
+}
+
 int bxroot_sysvshm_anchor_fd(void)
 {
     struct stat st;
@@ -240,30 +253,21 @@ int bxroot_sysvshm_anchor_fd(void)
     if (fd < 0 || !__atomic_load_n(&g_shm_ready, __ATOMIC_ACQUIRE))
         return -1;
     r = shm_svc6(NR_FSTAT, fd, (long)&st, 0, 0, 0, 0);
-    if (r != 0 || !S_ISDIR(st.st_mode) || st.st_dev != g_shm_dev ||
-        st.st_ino != g_shm_ino || st.st_uid != g_shm_owner ||
-        (st.st_mode & 0077) != 0)
+    if (r != 0 || !shm_dir_matches_anchor(&st))
         return -1;
     return fd;
 }
 
 /*
- * ★ 必须额外校验"目录**路径**还在"（缺陷修复，2026-10-18）★
+ * ★ 必须校验配置路径仍指向缓存的目录对象 ★
  *
- * 原实现只对 anchor fd 做 fstat 并比对 dev/ino。但**已删除目录的 fd
- * 仍然可以 fstat 成功，而且 inode 号不变**（实测：rmdir 前后
- * fstat 都返回 0、st_ino 完全相同）。也就是说：
+ * 已删除目录的 fd 仍可 fstat 成功，且 inode 号不变；另外，原路径也可能
+ * 被另一个目录替换。故除验证 anchor fd 外，还按路径重新打开并 fstat，
+ * 要求 dev/ino/owner 与缓存快照一致。只检查“路径上存在某个目录”不足以
+ * 防止继续向被移走的旧目录写入。
  *
- *     guest 删掉段目录 → anchor fd 还在，fstat 一切正常
- *     → 本函数返回"有效"
- *     → 但 openat(anchor_fd, "seg-N", O_CREAT) 必然 ENOENT
- *     → 新建段失败，且自愈路径永远不会被触发
- *
- * 所以仅靠 fd 无法察觉目录被删。这里再加一次**按路径**的打开：
- * 路径打不开 ⇒ 目录确实没了 ⇒ 判失效，交给 shm_mkdir 重建。
- *
- * 额外开销是一次 openat，且只在构造期与出错路径上发生，不进热路径。
- * 仍然全程裸 syscall，可在 SIGSYS 处理器上下文安全调用。
+ * 两侧都要求 owner rwx 且 group/other 权限全无：缺少 owner 搜索/写入权限
+ * 的目录不能作为可用 backing anchor。全程裸 syscall，可在 SIGSYS 上下文用。
  */
 static int shm_anchor_valid(void)
 {
@@ -274,18 +278,16 @@ static int shm_anchor_valid(void)
     if (fd < 0 || !__atomic_load_n(&g_shm_ready, __ATOMIC_ACQUIRE))
         return 0;
 
-    /* 第一关：fd 侧元数据（dev/ino/owner/权限位） */
+    /* 第一关：fd 侧元数据（身份及可用权限） */
     r = shm_svc6(NR_FSTAT, fd, (long)&st, 0, 0, 0, 0);
-    if (r != 0 || !S_ISDIR(st.st_mode) ||
-        st.st_dev != g_shm_dev || st.st_ino != g_shm_ino ||
-        st.st_uid != g_shm_owner || (st.st_mode & 0077) != 0)
+    if (r != 0 || !shm_dir_matches_anchor(&st))
         return 0;
 
     /*
-     * 第二关：**路径**是否仍然存在。
+     * 第二关：路径仍指向同一个目录对象，而不只是“某个目录存在”。
      *
-     * 已删除目录的 fd 会让第一关全过（见上面的实测），所以这一关是
-     * 必需的，否则目录被删后永远不会自愈。
+     * 若配置路径被替换，旧 dirfd 仍可能有效；必须比较重新打开对象的
+     * dev/ino/owner 与缓存快照，避免继续把操作导向被移走的旧目录。
      */
     if (g_shm_dir[0] == '\0')
         return 0;
@@ -293,8 +295,11 @@ static int shm_anchor_valid(void)
                      K_O_DIRECTORY | K_O_CLOEXEC | K_O_NOFOLLOW | K_O_NONBLOCK,
                      0, 0, 0);
     if (probe < 0)
-        return 0;                       /* 路径不在了 → 判失效，触发重建 */
+        return 0;
+    r = shm_svc6(NR_FSTAT, probe, (long)&st, 0, 0, 0, 0);
     SVC(NR_CLOSE, probe, 0, 0);
+    if (r != 0 || !shm_dir_matches_anchor(&st))
+        return 0;
 
     return 1;
 }
@@ -321,7 +326,7 @@ int bxroot_sysvshm_init(const char *host_dir)
     if (fd < 0)
         return -1;
     r = shm_svc6(NR_FSTAT, fd, (long)&st, 0, 0, 0, 0);
-    if (r < 0 || !S_ISDIR(st.st_mode) || (st.st_mode & 0077) != 0) {
+    if (r < 0 || !shm_dir_is_usable(&st)) {
         SVC(NR_CLOSE, fd, 0, 0);
         return -1;
     }
@@ -421,7 +426,7 @@ static int shm_mkdir(void)
         return -1;
 
     r = shm_svc6(NR_FSTAT, fd, (long)&st, 0, 0, 0, 0);
-    if (r < 0 || !S_ISDIR(st.st_mode) || (st.st_mode & 0077) != 0) {
+    if (r < 0 || !shm_dir_is_usable(&st)) {
         SVC(NR_CLOSE, fd, 0, 0);
         return -1;
     }
@@ -512,9 +517,9 @@ static long shm_new_segment(long size, int *out_fd)
          * 是确定性崩溃。也就是说"支持 0 字节段"这条实现反而成了一个
          * 可达的进程崩溃点。
          *
-         * 修法：size == 0 时按一页 ftruncate。段长语义仍报 shm_segsz=0
-         * （IPC_STAT 用创建者传入的 size），只是 backing 文件有实体页，
-         * 映射可安全访问。这与"映射一页"的既有设计一致。
+         * 修法：size == 0 时按一页 ftruncate，映射有实体页可安全访问。
+         * 现有磁盘格式只存 backing 文件长度，不另存请求长度，所以
+         * IPC_STAT 对该兼容扩展报告一页；不能区分它与显式请求一页。
          */
         {
             unsigned long fit = (size > 0) ? (unsigned long)size

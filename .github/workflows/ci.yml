@@ -3,30 +3,12 @@
 # =====================================================================
 #
 # 三个 job，互相独立、可并行：
-#   1. build      —— 编译运行时（含 ICE 重试逻辑），上传产物 artifact
-#   2. test       —— 全量回归 test/RUN_ALL.sh（退出码非 0 即红）
-#   3. warn-gate  —— 编译告警门禁 test/RUN_WARN_GATE.sh（零告警单独展示）
+#   1. build      —— ARM64 编译并验收 8 件 ELF，附带运行时能力元数据
+#   2. test       —— 全量回归 test/RUN_ALL.sh（遵循原有适用性与安全判据）
+#   3. warn-gate  —— ARM64 编译告警门禁（覆盖 AArch64 专用路径）
 #
-# 项数口径：不写死数字。`RUN_ALL.sh` 的项数随测试增加而变（2026-09-19
-# 时为 26 项：25 通过 + 1 按环境跳过），而注释里的写死数字已多次落后
-# （曾写 21、18）。判红只看退出码，不看项数。
-#
-# 已知限制（首次落地必读）
-# ------------------------
-# * 本工作流只做过**静态校验**（YAML 语法 + 结构核对），未在真实
-#   GitHub runner 上跑过 —— 推送后的第一次运行必须人工确认。
-# * x86_64 runner 上，回归里架构特定断言会按设计 SKIP（如
-#   RUN_PATH_FORMS / RUN_FALLBACK），这是预期行为，不算失败；
-#   判红只看 RUN_ALL.sh 的退出码。
-# * e2e（--e2e）默认不跑，无需额外参数；它需要真机 rootfs。
-# * 环境差异提示：测试由被测进程自行 LD_PRELOAD bxroot，不依赖
-#   "宿主 shell 外层预加载"这类机制，在标准 GitHub runner 上行为
-#   与本仓库开发容器（LD_PRELOAD 被外层劫持）不同，以 runner 为准。
-# * 必过的是 ubuntu-24.04-arm（2026-10-31 调换）。bxroot 只支持 aarch64，
-#   x86_64 上大量探针含 aarch64 内联汇编（如 `register … asm("x2")`），
-#   编译即失败而不是 SKIP —— 2026-10-19 的 run 里 x86 红 15 项多为此类。
-#   原先反过来（x86 必过、arm 允许失败），导致 CI 红色不反映真实质量。
-#   x86 保留为 continue-on-error 观察项。
+# ubuntu-24.04-arm 必过；x86_64 仍为只构建 runtime、观察回归的非阻塞项。
+# e2e 默认不跑（需真机 rootfs）；不修改测试自身的环境检查或退出码。
 
 name: ci
 
@@ -69,33 +51,85 @@ jobs:
       - name: 安装构建依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc libc6-dev libtalloc-dev gawk
+          sudo apt-get install -y gcc libc6-dev libtalloc-dev gawk make python3 util-linux
         timeout-minutes: 10
 
-      # BUILD_RUNTIME.sh 自带 gcc ICE 逐级重试（-O2 → -O1 → -O0），
-      # CI 上偶发 ICE 由脚本自身消化，这里不需要额外重试壳。
+      - name: 验证构建发布与 ELF 门禁
+        run: |
+          python3 test/test_build_publication.py
+          python3 test/test_arm64_elf_gate.py
+          python3 test/test_make_incremental.py
+          python3 test/test_runtime_metadata.py
+        timeout-minutes: 2
+
+      # 保留默认 profile、元数据、动态符号验收和脚本内的 ICE 回退。
       - name: 构建运行时
-        run: sh BUILD_RUNTIME.sh
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bxroot-build"
+          LC_ALL=C CC=gcc BXROOT_BUILD_PROFILE=default \
+            BXROOT_BUILD_LOG="$RUNNER_TEMP/bxroot-build/runtime-compiler.log" \
+            sh BUILD_RUNTIME.sh 2>&1 | tee "$RUNNER_TEMP/bxroot-build/runtime.log"
         timeout-minutes: 30
 
-      - name: 上传构建产物
+      # 其余七件不覆盖上一步验收完成的 runtime。固定 -O1 对齐警告门禁，
+      # 避开已知 GCC 13 -O2 ICE；不重试/忽略任何失败。
+      - name: 构建并校验 ARM64 八件产物
+        if: matrix.runner == 'ubuntu-24.04-arm'
+        shell: bash
+        run: |
+          LC_ALL=C make -j2 CC=gcc OPT_LEVEL=-O1 companions 2>&1 | tee "$RUNNER_TEMP/bxroot-build/companions.log"
+          make check-elf 2>&1 | tee "$RUNNER_TEMP/bxroot-build/elf.log"
+        timeout-minutes: 15
+
+      - name: 核对运行时与元数据配对
+        run: python3 tools/check-runtime-metadata.py --profile default build
+
+      - name: 上传运行时及能力元数据
         uses: actions/upload-artifact@v4
         with:
           name: libbxroot-runtime-${{ matrix.runner }}
-          path: build/libbxroot-runtime.so
+          path: |
+            build/libbxroot-runtime.so
+            build/BUILD-METADATA
           if-no-files-found: error
         timeout-minutes: 10
 
+      - name: 上传其他 ARM64 产物
+        if: matrix.runner == 'ubuntu-24.04-arm'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bxroot-companions-${{ matrix.runner }}
+          path: |
+            build/libbxroot.so
+            build/libbxroot-linker.so
+            build/libbxroot-bridge.so
+            build/libbxroot-stub-loader.so
+            build/libbxroot-ulx.so
+            build/bx-host
+            build/libbxroot-enter.so
+          if-no-files-found: error
+        timeout-minutes: 10
+
+      - name: 保留构建与 ELF 检查日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bxroot-build-evidence-${{ matrix.runner }}
+          path: ${{ runner.temp }}/bxroot-build/*.log
+          if-no-files-found: warn
+          retention-days: 7
+
   # -------------------------------------------------------------------
-  # job2：全量回归
-  # 与 build 并行、独立构建后自跑（RUN_ALL.sh 第 9 项本身含构建步骤，
-  # 且各用例自行编译探针二进制，不依赖 job1 的 artifact）。
+  # job2：全量回归（与 build 并行，不依赖其 artifact）
   # -------------------------------------------------------------------
   test:
     name: regression (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     continue-on-error: ${{ matrix.allow_fail }}
     timeout-minutes: 60
+    env:
+      BXROOT_RESULT_BASE: ${{ github.workspace }}/build/ci-evidence
     strategy:
       fail-fast: false
       matrix:
@@ -112,21 +146,56 @@ jobs:
       - name: 安装构建依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc libc6-dev libtalloc-dev gawk
+          sudo apt-get install -y gcc libc6-dev libtalloc-dev gawk make python3 util-linux
         timeout-minutes: 10
 
-      # 不带参数：e2e 默认不跑；x86_64 上的架构相关 SKIP 是预期，
-      # 只认退出码 —— 非 0 即红。
+      # ARM64 回归有直接读取 bx-host / libbxroot-enter.so 的 ELF 合约测试；
+      # RUN_ALL.sh 本身只构建 runtime，不能在干净检出中省略这些前置产物。
+      - name: 构建 ARM64 回归前置产物
+        if: matrix.runner == 'ubuntu-24.04-arm'
+        shell: bash
+        run: |
+          mkdir -p "$BXROOT_RESULT_BASE"
+          LC_ALL=C make -j2 CC=gcc OPT_LEVEL=-O1 build/bx-host build/libbxroot-enter.so \
+            2>&1 | tee "$BXROOT_RESULT_BASE/host-build.log"
+        timeout-minutes: 15
+
+      - name: 验证回归运行器的隔离与结果分类
+        shell: bash
+        run: |
+          mkdir -p "$BXROOT_RESULT_BASE"
+          sh test/RUN_RUNNER_SELFTEST.sh 2>&1 | tee "$BXROOT_RESULT_BASE/runner-selftest.log"
+        timeout-minutes: 2
+
+      # 不带参数：e2e 默认不跑；需真实隔离的步骤保留 BLOCKED 和非零退出状态。
       - name: 全量回归
-        run: sh test/RUN_ALL.sh
+        shell: bash
+        run: |
+          mkdir -p "$BXROOT_RESULT_BASE"
+          sh test/RUN_ALL.sh 2>&1 | tee "$BXROOT_RESULT_BASE/regression.log"
         timeout-minutes: 30
+
+      - name: 保留回归结果与各测试日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bxroot-regression-evidence-${{ matrix.runner }}
+          path: |
+            ${{ env.BXROOT_RESULT_BASE }}/*.log
+            ${{ env.BXROOT_RESULT_BASE }}/quick-*/results.txt
+            ${{ env.BXROOT_RESULT_BASE }}/quick-*/step-*.log
+            ${{ env.BXROOT_RESULT_BASE }}/selftest-*/output.log
+            ${{ env.BXROOT_RESULT_BASE }}/selftest-*/quick-*/results.txt
+            ${{ env.BXROOT_RESULT_BASE }}/selftest-*/quick-*/step-*.log
+          if-no-files-found: warn
+          retention-days: 7
 
   # -------------------------------------------------------------------
   # job3：编译告警门禁（零告警要求单独一眼可见，不淹没在回归里）
   # -------------------------------------------------------------------
   warn-gate:
     name: warn-gate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
       - name: 检出代码
@@ -136,10 +205,27 @@ jobs:
       - name: 安装构建依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc libc6-dev libtalloc-dev gawk
+          sudo apt-get install -y gcc libc6-dev libtalloc-dev gawk python3
         timeout-minutes: 10
 
-      # 逐编译单元真实编译（-c -O1）统计 warning，任何一条即失败
+      - name: 告警门禁状态机自测
+        shell: bash
+        run: python3 test/test_warn_gate.py 2>&1 | tee "$RUNNER_TEMP/bxroot-warn-gate-selftest.log"
+        timeout-minutes: 3
+
+      # 逐编译单元真实编译（-c -O1）；warning 或未完成检查均使作业失败。
       - name: 编译告警门禁
-        run: sh test/RUN_WARN_GATE.sh
-        timeout-minutes: 30
+        shell: bash
+        run: LC_ALL=C CC=gcc sh test/RUN_WARN_GATE.sh -v 2>&1 | tee "$RUNNER_TEMP/bxroot-warn-gate.log"
+        timeout-minutes: 20
+
+      - name: 保留告警门禁日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bxroot-warn-gate-evidence-arm64
+          path: |
+            ${{ runner.temp }}/bxroot-warn-gate.log
+            ${{ runner.temp }}/bxroot-warn-gate-selftest.log
+          if-no-files-found: warn
+          retention-days: 7

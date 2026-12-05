@@ -27,13 +27,14 @@ static int wr(const char *p,const char *b,size_t n) {
 int main(void) {
     char dir[]="/tmp/bxroot-l2s-baseline-XXXXXX",a[512],b[512],mid[4096],end[4096];
     struct stat st={0};
-    l2s_rt_ops ops={ls,sl,rn,un,rl,ac,rd,wr};
+    l2s_rt_ops ops={ls,sl,rn,un,rl,ac,rd,wr,NULL};
     l2s_config cfg=L2S_CONFIG_DEFAULT;
     int r,lr,result;
     if(!mkdtemp(dir)){perror("mkdtemp");return 1;}
     snprintf(a,sizeof a,"%s/a.txt",dir); snprintf(b,sizeof b,"%s/b.txt",dir);
     cfg.l2s_dir=NULL; cfg.scheme=L2S_SCHEME_PROOT;
-    l2s_rt_init(&ops,&cfg);
+    r=l2s_rt_init(&ops,&cfg);
+    if(r!=0){fprintf(stderr,"BASELINE_SETUP_FAIL: l2s init rc=%d\n",r);rmdir(dir);return 1;}
     if(wr(a,"fixture",7)){rmdir(dir);return 1;}
     r=l2s_rt_link(a,b); errno=0; lr=lstat(a,&st);
     printf("link=%d client_lstat=%d errno=%d mode=%o symlink=%d\n",r,lr,errno,(unsigned)st.st_mode,S_ISLNK(st.st_mode));

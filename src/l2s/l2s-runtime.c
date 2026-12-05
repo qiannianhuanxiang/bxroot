@@ -25,7 +25,7 @@
 
 static const l2s_rt_ops *g_ops = NULL;
 static l2s_config g_cfg;
-static int g_enabled = 0;
+static volatile int g_enabled = 0;
 static int g_hide_symlink = 1;
 static l2s_rt_stats g_stats;
 /*
@@ -59,18 +59,18 @@ static const char *base_of(const char *path)
  * 绑定挂载变化后失效；相对路径天然免疫。
  *
  * 【边界】
- *   - 两者都不是绝对路径（**都相对 cwd**）时，可安全按目录层级算相对；
- *   - 任一为绝对路径时，退回**绝对路径**（此时无法保证用相对形式）；
- *   - 结果放不下 → 返回 -1，调用方退回绝对路径或原样。
+ *   - 两者都相对 cwd，且目的端需要回退的分量均为实际目录时，按层级计算；
+ *   - 绝对路径、无法验证的目录分量或空间不足时返回 -1，由调用方处理。
  *
  * 返回 0 成功，-1 失败（out 未定义）。
  */
 static int l2s_relpath(const char *target, const char *ref,
                        char *out, size_t outsz)
 {
+    enum { MAX_SEGMENTS = 64 };
     char tdir[L2S_PATH_MAX], rdir[L2S_PATH_MAX];
     const char *tp, *rp;
-    const char *tseg[64], *rseg[64];
+    const char *tseg[MAX_SEGMENTS], *rseg[MAX_SEGMENTS];
     int tn = 0, rn = 0, i, common;
     size_t used = 0;
 
@@ -111,21 +111,27 @@ static int l2s_relpath(const char *target, const char *ref,
 
     /* 逐段切分。空段与 "." 忽略；".." 保留（语义上要弹栈）。 */
     tp = tdir;
-    while (*tp != '\0' && tn < 64) {
+    while (*tp != '\0') {
         const char *e = strchr(tp, '/');
         size_t n = (e != NULL) ? (size_t)(e - tp) : strlen(tp);
-        if (n != 0 && !(n == 1 && tp[0] == '.'))
+        if (n != 0 && !(n == 1 && tp[0] == '.')) {
+            if (tn == MAX_SEGMENTS)
+                return -1;
             tseg[tn++] = tp;
+        }
         if (e == NULL)
             break;
         tp = e + 1;
     }
     rp = rdir;
-    while (*rp != '\0' && rn < 64) {
+    while (*rp != '\0') {
         const char *e = strchr(rp, '/');
         size_t n = (e != NULL) ? (size_t)(e - rp) : strlen(rp);
-        if (n != 0 && !(n == 1 && rp[0] == '.'))
+        if (n != 0 && !(n == 1 && rp[0] == '.')) {
+            if (rn == MAX_SEGMENTS)
+                return -1;
             rseg[rn++] = rp;
+        }
         if (e == NULL)
             break;
         rp = e + 1;
@@ -153,6 +159,22 @@ static int l2s_relpath(const char *target, const char *ref,
      * 实测：`cp -al src dst` 后 `dst/a -> ..src/.l2s.a0001`。
      */
     for (i = common; i < rn; i++) {
+        char *r = rdir + (rseg[i] - rdir);
+        char *end = strchr(r, '/');
+        struct stat st;
+        int ordinary_dir;
+
+        /* Neither '..' nor a symlink component can be undone by adding
+         * one '..' to a path resolved from the destination directory. */
+        if (r[0] == '.' && r[1] == '.' && (r[2] == '/' || r[2] == '\0'))
+            return -1;
+        if (end != NULL)
+            *end = '\0';
+        ordinary_dir = g_ops->lstat(rdir, &st) == 0 && S_ISDIR(st.st_mode);
+        if (end != NULL)
+            *end = '/';
+        if (!ordinary_dir)
+            return -1;
         if (used + 3 >= outsz)
             return -1;
         memcpy(out + used, "../", 3);
@@ -308,18 +330,14 @@ static int write_nlink(const char *final_path, unsigned int n)
  * ★ 原子的"读-改-写"：优先走注入方的 update_small ★
  * （缺陷修复，2026-10-18：跨进程丢更新）
  *
- * 返回值：
- *    0    成功，*out 为新值
- *   -1    update_small 可用但失败（egress 已在其中定好；此处统一返回
- *         -errno 语义，调用方按需转换）
+ * 返回 0 才表示更新成功，*out 为新值；失败返回负 errno。
  *
  * 【为什么保留回退分支】l2s-runtime.c 是能独立编译的单元，单测与既有
- * 注入方可能只实现了 read/write。回退路径与修前完全一致（进程内锁 +
- * 读 + 写），所以"没有 update_small"不是错误，只是覆盖范围回到线程级。
+ * 注入方可能只实现了 read/write。回退路径用进程内锁覆盖读和写，所以
+ * "没有 update_small"不是错误，只是锁的覆盖范围回到线程级。
  *
- * 【delta 的语义】只有 ±1：调用方已经做过边界判断（EMLINK / 最后一条），
- * 这里只负责把"读-加-写"合成一步。用 int 而不是 unsigned 是为了让
- * 减一在 0 上自然得到负值，由调用方判定"是不是最后一条"。
+ * 【delta 的语义】只有 ±1：基于有效的现有计数更新，加一不能超过上限，
+ * 减一允许 1 -> 0；调用方必须确认更新成功后才能使用新值。
  */
 static int cnt_add(const char *final_path, int delta, unsigned int *out)
 {
@@ -350,9 +368,10 @@ static int cnt_add(const char *final_path, int delta, unsigned int *out)
         } else if (nv > (long)L2S_NLINK_MAX) {
             rc = -EMLINK;
         } else {
-            *out = (unsigned int)nv;
             if (nv != (long)v)
                 rc = write_nlink(final_path, (unsigned int)nv);
+            if (rc == 0)
+                *out = (unsigned int)nv;
         }
     }
     cnt_unlock();
@@ -365,9 +384,12 @@ static int cnt_add(const char *final_path, int delta, unsigned int *out)
 
 int l2s_rt_init(const l2s_rt_ops *ops, const l2s_config *cfg)
 {
-    if (ops == NULL)
+    if (ops == NULL || ops->lstat == NULL || ops->symlink == NULL ||
+        ops->rename == NULL || ops->unlink == NULL || ops->readlink == NULL ||
+        ops->read_small == NULL || ops->write_small == NULL)
         return -EINVAL;
 
+    __atomic_store_n(&g_enabled, 0, __ATOMIC_RELEASE);
     g_ops = ops;
     g_cfg = cfg != NULL ? *cfg : (l2s_config)L2S_CONFIG_DEFAULT;
 
@@ -439,18 +461,18 @@ int l2s_rt_init(const l2s_rt_ops *ops, const l2s_config *cfg)
      * 集中目录布局时，l2s_dir 也可能为 NULL（"中间层放在原文件旁边"），
      * 由 l2s 纯逻辑层处理，这里不需要额外动作。
      */
-    g_enabled = 1;
+    __atomic_store_n(&g_enabled, 1, __ATOMIC_RELEASE);
     return 0;
 }
 
 int l2s_rt_enabled(void)
 {
-    return g_enabled && g_ops != NULL;
+    return __atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE) && g_ops != NULL;
 }
 
 void l2s_rt_shutdown(void)
 {
-    g_enabled = 0;
+    __atomic_store_n(&g_enabled, 0, __ATOMIC_RELEASE);
     g_ops = NULL;
 }
 
@@ -490,7 +512,9 @@ static int probe_fake_link(const char *path, char *out_mid, size_t outsz)
         return 0;
 
     n = g_ops->readlink(path, target, sizeof(target) - 1);
-    if (n <= 0)
+    /* A full readlink buffer may be a truncated path, never classify it. */
+    if (n <= 0 || (size_t)n >= sizeof(target) - 1 ||
+        memchr(target, '\0', (size_t)n) != NULL)
         return 0;
     target[n] = '\0';
 
@@ -550,9 +574,9 @@ static int probe_fake_link(const char *path, char *out_mid, size_t outsz)
      * 于是 `l2s_rt_patch_stat` 静默 return，**st_nlink/st_mode 的伪装
      * 完全不发生** → lstat 报 islink=1 size=64（符号链接的 size）。
      *
-     * 判据：target 带 '/' 或首字符是 '/' ⇒ 它自身已可解析，直接用。
+     * 只有首字符为 '/' 才是绝对路径；诸如 '../src/.l2s.*' 仍须锚定。
      */
-    if (strchr(target, '/') == NULL) {
+    if (target[0] != '/') {
         const char *sl = strrchr(path, '/');
         size_t dlen = (sl != NULL) ? (size_t)(sl - path) + 1 : 0;
 
@@ -591,10 +615,21 @@ static int resolve_final(const char *mid, char *out_final, size_t outsz)
 {
     char target[L2S_PATH_MAX];
     ssize_t n;
+    int saved_errno = errno;
 
+    /* A failing backend that leaves errno untouched must not inherit an
+     * error from the earlier destination lookup. */
+    errno = 0;
     n = g_ops->readlink(mid, target, sizeof(target) - 1);
-    if (n <= 0)
-        return -errno;
+    if (n < 0)
+        return errno != 0 ? -errno : -EIO;
+    errno = saved_errno;
+    if (n == 0)
+        return -EINVAL;
+    if ((size_t)n >= sizeof(target) - 1)
+        return -ENAMETOOLONG;
+    if (memchr(target, '\0', (size_t)n) != NULL)
+        return -EINVAL;
     target[n] = '\0';
 
     /*
@@ -619,7 +654,7 @@ static int resolve_final(const char *mid, char *out_final, size_t outsz)
                     memcpy(joined + dlen, target, strlen(target) + 1);
                     rc = l2s_decode_ex(&g_cfg, joined, NULL, &info);
                     if (rc == L2S_OK && info.kind == L2S_KIND_FINAL) {
-                        if (strlen(target) >= outsz)
+                        if (strlen(joined) >= outsz)
                             return -ENAMETOOLONG;
                         memcpy(out_final, joined, strlen(joined) + 1);
                         return 0;
@@ -644,20 +679,15 @@ static int resolve_final(const char *mid, char *out_final, size_t outsz)
      * 【为什么在这里锚定而不是改 read_nlink 签名】调用点共 6 处，
      * 在出口统一锚定，全部受益 —— 少一个改动点就少一次漏入口的机会。
      */
-    if (target[0] != '/' && strchr(target, '/') == NULL) {
+    if (target[0] != '/') {
         const char *sl = strrchr(mid, '/');
         size_t dlen = (sl != NULL) ? (size_t)(sl - mid) + 1 : 0;
-        if (dlen > 0) {
-            char anchored[L2S_PATH_MAX];
-            if (dlen + strlen(target) < sizeof(anchored)) {
-                memcpy(anchored, mid, dlen);
-                memcpy(anchored + dlen, target, strlen(target) + 1);
-                if (strlen(anchored) >= outsz)
-                    return -ENAMETOOLONG;
-                memcpy(out_final, anchored, strlen(anchored) + 1);
-                return 0;
-            }
-        }
+        size_t len = strlen(target);
+        if (dlen >= outsz || len >= outsz - dlen)
+            return -ENAMETOOLONG;
+        memcpy(out_final, mid, dlen);
+        memcpy(out_final + dlen, target, len + 1);
+        return 0;
     }
 
     if (strlen(target) >= outsz)
@@ -720,27 +750,140 @@ int l2s_rt_resolve_fake_link(const char *path, char *out, size_t outsz)
 /* link()                                                             */
 /* ------------------------------------------------------------------ */
 
-/*
- * 首次链接时挑选一个空闲代号。参考实现 用 access(F_OK) 探测，它**跟随**符号
- * 链接，因此悬空的中间层会被当成空闲槽位 —— 这个语义由注入方复现。
- *
- * l2s_exists_fn 的签名是 int (*)(const char *, void *)。
- */
-static int exists_cb(const char *candidate, void *ctx)
+/* Isolate each observation from stale errno and return a negative status. */
+static int checked_lstat(const char *path, struct stat *st)
 {
-    (void)ctx;
-    return g_ops->access(candidate, F_OK) == 0;
+    int saved_errno = errno;
+    errno = 0;
+    int rc = g_ops->lstat(path, st);
+    int error = errno;
+    errno = saved_errno;
+    return rc == 0 ? 0 : (error != 0 ? -error : -EIO);
+}
+
+/* Namespace callbacks share the same error contract as lstat. */
+static int checked_path_op(int (*op)(const char *, const char *),
+                           const char *from, const char *to)
+{
+    int saved_errno = errno;
+    errno = 0;
+    int rc = op(from, to);
+    int error = errno;
+    errno = saved_errno;
+    return rc == 0 ? 0 : (error != 0 ? -error : -EIO);
+}
+
+static int checked_unlink(const char *path)
+{
+    int saved_errno = errno;
+    errno = 0;
+    int rc = g_ops->unlink(path);
+    int error = errno;
+    errno = saved_errno;
+    return rc == 0 ? 0 : (error != 0 ? -error : -EIO);
+}
+
+/* lstat 不跟随悬空中间层；只有 ENOENT 才能证明槽位空闲。 */
+static int entry_occupied(const char *path)
+{
+    struct stat st;
+    int rc = checked_lstat(path, &st);
+    return rc == 0 ? 1 : (rc == -ENOENT ? 0 : rc);
+}
+
+/* 旧故障或中途退出可能只留下 final 或 .cnt，不能覆盖它们。先用独占
+ * symlink 认领 mid，再复核数据与计数；不依赖一次路径探测来实现互斥。 */
+static int claim_generation(const char *oldpath, char *mid, char *final)
+{
+    char cnt[L2S_PATH_MAX];
+
+    for (unsigned int gen = L2S_GEN_FIRST; gen <= L2S_GEN_LAST; gen++) {
+        int rc = l2s_make_paths_ex(&g_cfg, oldpath, gen, 2, NULL, mid, final);
+        if (rc != L2S_OK)
+            return rc == L2S_ENAMETOOLONG ? -ENAMETOOLONG : -EINVAL;
+        if (l2s_refcount_path(final, cnt, sizeof(cnt)) != L2S_OK)
+            return -ENAMETOOLONG;
+        rc = entry_occupied(mid);
+        if (rc == 0)
+            rc = entry_occupied(final);
+        if (rc == 0)
+            rc = entry_occupied(cnt);
+        if (rc < 0)
+            return rc;
+        if (rc > 0)
+            continue;
+        /* mid 与 final 在同一目录，用 basename 避免搬迁后失效。 */
+        rc = checked_path_op(g_ops->symlink, base_of(final), mid);
+        if (rc == -EEXIST)
+            continue;
+        if (rc != 0)
+            return rc;
+        rc = entry_occupied(final);
+        if (rc == 0)
+            rc = entry_occupied(cnt);
+        if (rc == 0)
+            return 0;
+        int unlink_rc = checked_unlink(mid);
+        if (unlink_rc != 0 && unlink_rc != -ENOENT)
+            return unlink_rc;
+        if (rc < 0)
+            return rc;
+    }
+    return -ENOSPC;
+}
+
+/* 释放尚未发布到客户名字的代号：保持 mid 到计数清理完为止。 */
+static void discard_generation(const char *mid, const char *final)
+{
+    char cnt[L2S_PATH_MAX];
+
+    if (l2s_refcount_path(final, cnt, sizeof(cnt)) != L2S_OK)
+        return;
+    int rc = checked_unlink(cnt);
+    if (rc != 0 && rc != -ENOENT)
+        return;
+    (void)checked_unlink(mid);
+}
+
+/* 仅用于还没有发布任何客户链接的链。归还内容失败时保留内部文件。 */
+static void rollback_unpublished_link(const char *oldpath, const char *mid,
+                                      const char *final)
+{
+    /* 不主动覆盖已经重新出现的原名字；路径检查和改名不是一个事务。 */
+    if (entry_occupied(oldpath) != 0 || g_ops->rename(final, oldpath) != 0)
+        return;
+    discard_generation(mid, final);
+}
+
+/* A cwd-relative path must never be stored verbatim in a symlink in
+ * another directory. If relative construction fails, use a checked absolute
+ * form; callers prepare the target before changing data or refcounts. */
+static int make_link_target(const char *mid, const char *linkpath,
+                            char *out, size_t outsz)
+{
+    char cwd[L2S_PATH_MAX];
+    int n;
+
+    if (mid[0] == '/') {
+        n = snprintf(out, outsz, "%s", mid);
+    } else if (l2s_relpath(mid, linkpath, out, outsz) == 0) {
+        return 0;
+    } else {
+        if (getcwd(cwd, sizeof(cwd)) == NULL)
+            return -errno;
+        n = snprintf(out, outsz, "%s/%s", cwd, mid);
+    }
+    return n >= 0 && (size_t)n < outsz ? 0 : -ENAMETOOLONG;
 }
 
 int l2s_rt_link(const char *oldpath, const char *newpath)
 {
     char mid[L2S_PATH_MAX];
     char final[L2S_PATH_MAX];
-    l2s_paths paths;
+    char new_target[L2S_PATH_MAX];
     struct stat st;
-    unsigned int gen, count;
+    unsigned int count;
     int rc, is_fake;
-    int first_created = 0;   /* 本次调用是否新建了整条链（用于失败回滚） */
 
     if (!l2s_rt_enabled())
         return L2S_RT_PASSTHRU;
@@ -777,96 +920,56 @@ int l2s_rt_link(const char *oldpath, const char *newpath)
     }
 
     /* 目录不能硬链接。 */
-    if (g_ops->lstat(oldpath, &st) != 0)
-        return -errno;
+    rc = checked_lstat(oldpath, &st);
+    if (rc != 0)
+        return rc;
     if (S_ISDIR(st.st_mode))
         return -EPERM;
 
+    /* Preserve the usual EEXIST behavior without touching the source.
+     * Creation still has to handle EEXIST after this probe. */
+    rc = entry_occupied(newpath);
+    if (rc != 0)
+        return rc > 0 ? -EEXIST : rc;
     is_fake = probe_fake_link(oldpath, mid, sizeof(mid));
 
     if (!is_fake) {
         /* ---- 首次链接：建档 ---- */
         const char *base = base_of(oldpath);
+        char old_target[L2S_PATH_MAX];
 
         if (!S_ISLNK(st.st_mode) && base[0] == '\0')
             return -EINVAL;
 
-        rc = l2s_pick_generation(&g_cfg, oldpath, exists_cb, NULL, &gen);
-        if (rc != L2S_OK)
-            return rc == L2S_ERANGE ? -ENOSPC : -EINVAL;
-
-        /*
-         * 参考实现 首次链接写死的尾巴是字面量 ".0002"：它记的是**本次 link()
-         * 完成后**的链接数（原有 1 条 + 新建 1 条）。实证产物是
-         * "<uuid>0001.0001"，那是 link 计数被递减回来的结果，两者一致。
-         * 这里跟随 参考实现，写 2。
-         */
-        rc = l2s_make_paths_ex(&g_cfg, oldpath, gen, 2, &paths,
-                               mid, final);
-        if (rc != L2S_OK)
-            return rc == L2S_ENAMETOOLONG ? -ENAMETOOLONG : -EINVAL;
-
-        /* 内容搬到 final。 */
-        if (g_ops->rename(oldpath, final) != 0)
-            return -errno;
-
-        /*
-         * 中间层 -> final。
-         *
-         * ★ target 必须是**同目录下的名字**，不能是含目录的路径 ★
-         *
-         * 【缺陷（实测，2026-09-20）】`final` 是由 `oldpath` 派生的
-         * **cwd 相对路径**（如 `.git/objects/45/.l2s.x0001.0002`），
-         * 而符号链接的 target 是**相对链接所在目录**解析的 —— 于是
-         * 内核把它拼成
-         *     <mid 所在目录>/.git/objects/45/.l2s.x0001.0002
-         * 多了一层目录，**必然断链**。
-         *
-         * 触发条件很常见：**cwd ≠ 链接所在目录**。git 就是这样 ——
-         * cwd 是仓库根，对象在 `.git/objects/xx/` 下：
-         *
-         *     $ git add f.txt            # 首次 link → l2s 建档
-         *     $ git commit               # 读对象 → 断链
-         *     fatal: <hash> is not a valid object
-         *
-         * 宿主上看不出问题（真硬链接，不走 l2s），**只有 Android/bxroot
-         * 这种必须模拟硬链接的环境才暴露**。
-         *
-         * 【修法】`final` 与 `mid` 由 `l2s_make_paths_ex` 保证**恒同目录**
-         * （`final = mid + ".<NNNN>"`，见 l2s.c），所以 target 只需
-         * **basename**。用 basename 还顺带免疫 cwd 变化 —— 比绝对路径更稳
-         * （绝对路径会让中间层在 rootfs 迁移后失效）。
-         */
+        rc = claim_generation(oldpath, mid, final);
+        if (rc != 0)
+            return rc;
+        rc = make_link_target(mid, oldpath, old_target, sizeof(old_target));
+        if (rc == 0)
+            rc = make_link_target(mid, newpath, new_target, sizeof(new_target));
+        if (rc != 0) {
+            /* Only the reservation symlink exists; no data or count yet. */
+            (void)g_ops->unlink(mid);
+            return rc;
+        }
+        /* 先初始化计数，再移动源文件。锁失败或写回失败时，原名从未变动。 */
+        rc = write_nlink(final, 2);
+        if (rc != 0) {
+            discard_generation(mid, final);
+            return rc;
+        }
+        /* 拒绝已经观察到的源名字替换；这不是原子的 compare-and-rename。 */
         {
-            /*
-             * ★ target 要"相对 mid 所在目录"，且**保留目录信息** ★
-             *
-             * 初版只用 basename，虽然修好了内核解析，却**破坏了本层的
-             * 内部解析**：`resolve_final()` 会对 mid 做 readlink 拿到
-             * target，再交给 `l2s_decode_ex()`；后者需要能识别出
-             * "这是 .l2s.<name>NNNN.<NNNN> 形态的数据文件路径"，
-             * 纯 basename 缺少必要上下文 → 解码失败 → 返回 -EINVAL
-             * （实测：git 报 `unable to unlink '...': Invalid argument`）。
-             *
-             * 正解是 `l2s_relpath()`：算出的相对路径既有正确的解析基准
-             * （相对 mid 所在目录），又保留了完整目录信息供内部解码。
-             * 由于 final 与 mid **恒同目录**，正常情况下它就是 basename；
-             * 一旦将来两者不再同目录，这里也依然正确。
-             */
-            char ftarget[L2S_PATH_MAX];
-            const char *use = final;
-            const char *fbase = strrchr(final, '/');
-            fbase = (fbase != NULL) ? fbase + 1 : final;
-
-            if (l2s_relpath(final, mid, ftarget, sizeof(ftarget)) == 0)
-                use = ftarget;
-            else
-                use = fbase;    /* 兜底：同目录 ⇒ basename 足够 */
-
-            if (g_ops->symlink(use, mid) != 0) {
-                int e = errno;
-                (void)g_ops->rename(final, oldpath); /* 尽力回滚 */
-                return -e;
+            struct stat current;
+            rc = checked_lstat(oldpath, &current);
+            if (rc == 0 && (current.st_dev != st.st_dev || current.st_ino != st.st_ino ||
+                            (current.st_mode & S_IFMT) != (st.st_mode & S_IFMT)))
+                rc = -EAGAIN;
+            if (rc == 0)
+                rc = checked_path_op(g_ops->rename, oldpath, final);
+            if (rc != 0) {
+                discard_generation(mid, final);
+                return rc;
             }
         }
 
@@ -896,39 +999,19 @@ int l2s_rt_link(const char *oldpath, const char *newpath)
          * **恒同目录**（mid 由 oldpath 派生）⇒ 正确结果就是 basename。
          */
         {
-            char mtarget[L2S_PATH_MAX];
-            const char *use = mid;
-
-            if (l2s_relpath(mid, oldpath, mtarget, sizeof(mtarget)) == 0)
-                use = mtarget;
-
-            if (g_ops->symlink(use, oldpath) != 0) {
-                int e = errno;
-                (void)g_ops->unlink(mid);
-                (void)g_ops->rename(final, oldpath);
-                return -e;
+            rc = checked_path_op(g_ops->symlink, old_target, oldpath);
+            if (rc != 0) {
+                rollback_unpublished_link(oldpath, mid, final);
+                return rc;
             }
         }
 
-        /*
-         * 落下旁路计数 = 2（原有 1 条 + 本次新建 1 条）。
-         *
-         * 这一步不能省：后续 link()/unlink()/stat 全靠读它。少了它，
-         * 第二次 link() 会因读不到计数而失败，stat 也报不出链长。
-         * 放在最后做，是因为前面任何一步失败都已经回滚、不该留下计数。
-         */
-        if (write_nlink(final, 2) != 0) {
-            int e = errno;
-            (void)g_ops->unlink(oldpath);
-            (void)g_ops->unlink(mid);
-            (void)g_ops->rename(final, oldpath);
-            return -e;
-        }
-
         g_stats.link_first++;
-        first_created = 1;
     } else {
         /* ---- 后续链接：只把旁路计数加一 ---- */
+        rc = make_link_target(mid, newpath, new_target, sizeof(new_target));
+        if (rc != 0)
+            return rc;
         rc = resolve_final(mid, final, sizeof(final));
         if (rc != 0)
             return rc;
@@ -941,7 +1024,7 @@ int l2s_rt_link(const char *oldpath, const char *newpath)
         {
             int addrc = cnt_add(final, +1, &count);
             if (addrc != 0)
-                return addrc == -EMLINK ? -EMLINK : -EINVAL;
+                return addrc;
         }
 
         /*
@@ -976,63 +1059,13 @@ int l2s_rt_link(const char *oldpath, const char *newpath)
      * 宿主上是真硬链接，看不出问题。
      */
     {
-        char midrel[L2S_PATH_MAX];
-        const char *mtarget = mid;
-
-        if (l2s_relpath(mid, newpath, midrel, sizeof(midrel)) == 0)
-            mtarget = midrel;
-        else if (mid[0] != '/' && newpath[0] != '/') {
-            /*
-             * 相对路径算不出来（层数过深/缓冲不足）→ 退回**绝对路径**。
-             * 绝对路径在任何 cwd 下都正确，只是对 rootfs 迁移敏感；
-             * 宁可"迁移时可能失效"也不能"当场就断链"。
-             */
-            static char abuf[L2S_PATH_MAX];
-            char cwd[L2S_PATH_MAX];
-            if (getcwd(cwd, sizeof(cwd)) != NULL) {
-                if (snprintf(abuf, sizeof(abuf), "%s/%s", cwd, mid)
-                    < (int)sizeof(abuf))
-                    mtarget = abuf;
-            }
-        }
-
-        if (g_ops->symlink(mtarget, newpath) != 0) {
-            int e = errno;
-            /*
-             * ★ 失败必须回滚：这里不是"重放"，而是撤销本层自己的内部状态 ★
-             *
-             * 【缺陷（实测，2026-10-20）】此前这里直接 `return -e;`，注释写的
-             * 是"参考实现在这里做 decrement_link_count() 回滚，本层不静默重放"。
-             * 但把计数改回去**不是**重放客户操作：客户已经拿到错误返回、
-             * 认为什么都没发生，而旁路计数却已经被加过。
-             *
-             *     for i in 1 2 3; do ln a x; done   # x 已存在，三次都 EEXIST
-             *     stat -c %h b            ⇒ 5        （真实只有 2 个名字）
-             *     rm a; cat .l2s.a0001.cnt ⇒ 4       （真实应为 1）
-             *
-             * 后果：st_nlink 虚高、删到一半的数据文件永远留着；更糟的是
-             * 后续 unlink 会把计数减到与实际名字数不符，最终在还**有人引用**
-             * 时把数据文件删掉 → 另一个名字变成断链、数据丢失。
-             *
-             * 回滚分两种：
-             *  - 本次是新建链（first_created）：把刚建好的 mid/数据文件/计数
-             *    全部撤掉，数据文件原样改回 oldpath；
-             *  - 本次只是给已有链加名字：把刚加的计数减回去。
-             * 回滚本身失败也只保留原始 errno e —— 客户看到的仍是内核的
-             * 真实错误，不会被回滚错误覆盖。
-             */
-            if (first_created) {
-                char cntp[L2S_PATH_MAX];
-                (void)g_ops->unlink(oldpath);   /* oldpath -> mid */
-                (void)g_ops->unlink(mid);
-                (void)g_ops->rename(final, oldpath);   /* 数据文件归还原名 */
-                if (l2s_refcount_path(final, cntp, sizeof(cntp)) == L2S_OK)
-                    (void)g_ops->unlink(cntp);
-            } else {
-                unsigned int nv = 0;
-                (void)cnt_add(final, -1, &nv);
-            }
-            return -e;
+        rc = checked_path_op(g_ops->symlink, new_target, newpath);
+        if (rc != 0) {
+            unsigned int unused;
+            /* 原来的链接已对外可见，其他进程可能已经加链。只退回本次
+             * 未发布的新引用；失败时保守保留计数，绝不拆已发布的链。 */
+            (void)cnt_add(final, -1, &unused);
+            return rc;
         }
     }
 
@@ -1042,6 +1075,25 @@ int l2s_rt_link(const char *oldpath, const char *newpath)
 /* ------------------------------------------------------------------ */
 /* unlink()                                                           */
 /* ------------------------------------------------------------------ */
+
+/* Keep at least one old entry until the previous cleanup can no longer
+ * touch a reused slot. claim_generation() checks all three before reuse. */
+static void reap_generation(const char *mid, const char *final)
+{
+    char cnt[L2S_PATH_MAX];
+
+    int rc = checked_unlink(mid);
+    if (rc != 0 && rc != -ENOENT)
+        return;
+    rc = checked_unlink(final);
+    if (rc != 0 && rc != -ENOENT)
+        return;
+    if (l2s_refcount_path(final, cnt, sizeof(cnt)) == L2S_OK) {
+        rc = checked_unlink(cnt);
+        if (rc == 0 || rc == -ENOENT)
+            g_stats.unlink_free++;
+    }
+}
 
 int l2s_rt_unlink(const char *path)
 {
@@ -1059,64 +1111,26 @@ int l2s_rt_unlink(const char *path)
         return L2S_RT_PASSTHRU;
 
     rc = resolve_final(mid, final, sizeof(final));
+
+    /* 先删除客户要求的名字；失败时该名字可能仍引用数据，不能动计数。 */
+    int unlink_rc = checked_unlink(path);
+    if (unlink_rc != 0)
+        return unlink_rc;
     if (rc != 0) {
-        /* 链已损坏 —— 反正是要删的，直接删客户路径。 */
-        if (g_ops->unlink(path) != 0)
-            return -errno;
+        /* 链已损坏：客户路径已删除，没有可回收的已知数据。 */
         g_stats.unlink_free++;
         return 0;
     }
 
-    /*
-     * ★ 减一同样必须是原子的（缺陷修复，2026-10-18）★
-     * 若拆成"读 → 决定 → 写"，两个进程可能同时读到 1 而都判定自己是
-     * 最后一条 —— 一个删了主体，另一个再去删就是 ENOENT，或者更糟：
-     * 两边都执行回收，把别人的新链删掉。原子减一之后只有一方拿到 0。
-     */
-    {
-        int addrc = cnt_add(final, -1, &count);
-        if (addrc != 0) {
-            /* 0 或负数：链已损坏/计数不合法，交由调用方按修前口径处理 */
-            return -EINVAL;
-        }
-    }
-
+    /* 名字已经删除，即使记账失败也返回成功；不猜计数或回收共享数据。 */
+    if (cnt_add(final, -1, &count) != 0)
+        return 0;
     if (count > 0) {
-        /* 还有人引用：计数已在新值上，数据文件名保持不动。 */
         g_stats.unlink_dec++;
-    } else {
-        /* 最后一条：中间层与数据文件一起回收。 */
-        if (g_ops->unlink(mid) != 0)
-            return -errno;
-        if (g_ops->unlink(final) != 0)
-            return -errno;
-
-        /*
-         * ★ 一并删除 `.cnt` 旁路计数文件 ★
-         *
-         * 【缺陷（实测，2026-09-20，第十轮复核）】回收了中间层与数据文件，
-         * 却把 `<final>.cnt` 留在原地。后果有三：
-         *
-         *   1. **污染 `git fsck`**：对象目录里出现无法识别的
-         *      `.l2s.*.cnt` 文件 → `bad sha1 file: …`（宿主 0 条）；
-         *   2. **下次同 basename 重建链时读到脏计数** —— 该文件本应
-         *      随链一起消失，残留值会被当成"已有引用"；
-         *   3. 磁盘泄漏（每次 link/unlink 循环留一个）。
-         *
-         * 删除失败**不算错误**：文件本就不存在时 ENOENT 是正常的，
-         * 其它 errno 也不该让"已经删掉主体的 unlink"报失败 —— 主体
-         * 已回收是客户关心的事实。所以尽力删、忽略返回值。
-         */
-        {
-            char cnt[L2S_PATH_MAX];
-            if (l2s_refcount_path(final, cnt, sizeof(cnt)) == L2S_OK)
-                (void)g_ops->unlink(cnt);
-        }
-        g_stats.unlink_free++;
+        return 0;
     }
 
-    if (g_ops->unlink(path) != 0)
-        return -errno;
+    reap_generation(mid, final);
     return 0;
 }
 
@@ -1217,14 +1231,7 @@ int l2s_rt_rename_replace_commit(const char *mid, const char *final)
         g_stats.unlink_dec++;
         return 0;
     }
-    (void)g_ops->unlink(mid);
-    (void)g_ops->unlink(final);
-    {
-        char cnt[L2S_PATH_MAX];
-        if (l2s_refcount_path(final, cnt, sizeof(cnt)) == L2S_OK)
-            (void)g_ops->unlink(cnt);
-    }
-    g_stats.unlink_free++;
+    reap_generation(mid, final);
     return 0;
 }
 

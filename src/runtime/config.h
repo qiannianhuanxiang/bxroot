@@ -6,6 +6,7 @@
 #endif
 #include <limits.h>
 #include <stdbool.h>
+#include "../bind-limits.h"
 
 /* 默认 rootfs 路径 */
 #ifndef BXROOT_ROOTFS
@@ -14,9 +15,6 @@
 
 /* 最大路径长度 */
 #define MAX_PATH_LEN (PATH_MAX * 2)
-
-/* 最大 bind mount 数量 */
-#define MAX_BINDS 16
 
 /* 调试模式 */
 #ifndef BXROOT_VERBOSE

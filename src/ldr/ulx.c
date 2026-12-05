@@ -63,6 +63,56 @@ typedef struct {
     unsigned phnum;
 } ulx_image;
 
+typedef int (*ulx_unmap_fn)(void *, size_t);
+typedef unsigned long (*ulx_aux_value_fn)(unsigned long);
+
+/*
+ * MAP_FIXED_NOREPLACE 在旧内核上可能退化成地址 hint。返回非期望地址时
+ * 必须先释放实际返回的保留区并拒绝，不能继续对 ELF 地址使用 MAP_FIXED。
+ * release 注入点也让回归可用 mock 验证，不需要实际映射任何固定地址。
+ */
+static int ulx_check_fixed_reservation(void *actual, unsigned long expected,
+                                       size_t length, ulx_unmap_fn release)
+{
+    if ((unsigned long)actual == expected)
+        return 0;
+    if (release != NULL)
+        (void)release(actual, length);
+    errno = EEXIST;
+    return -1;
+}
+
+/* 集中构造交给 ld.so 的 auxv，允许 fixture 注入 auxv 查询值。 */
+static int ulx_build_auxv(unsigned long *av, const ulx_image *img,
+                          unsigned long random, unsigned long execfn,
+                          ulx_aux_value_fn aux_value)
+{
+    int na = 0;
+#define AUX(k, v) do { av[na++] = (unsigned long)(k); av[na++] = (unsigned long)(v); } while (0)
+    if (aux_value(AT_SYSINFO_EHDR))
+        AUX(AT_SYSINFO_EHDR, aux_value(AT_SYSINFO_EHDR));
+    AUX(AT_HWCAP, aux_value(AT_HWCAP));
+    AUX(AT_HWCAP2, aux_value(AT_HWCAP2));
+    AUX(AT_PAGESZ, aux_value(AT_PAGESZ));
+    AUX(AT_CLKTCK, aux_value(AT_CLKTCK));
+    AUX(AT_PHDR, img->phdr);
+    AUX(AT_PHENT, sizeof(Elf64_Phdr));
+    AUX(AT_PHNUM, img->phnum);
+    AUX(AT_BASE, 0);
+    AUX(AT_FLAGS, 0);
+    AUX(AT_ENTRY, img->entry);
+    AUX(AT_UID, getuid());
+    AUX(AT_EUID, geteuid());
+    AUX(AT_GID, getgid());
+    AUX(AT_EGID, getegid());
+    AUX(AT_SECURE, aux_value(AT_SECURE));
+    AUX(AT_RANDOM, random);
+    AUX(AT_EXECFN, execfn);
+    AUX(AT_NULL, 0);
+#undef AUX
+    return na;
+}
+
 static int load_elf(const char *path, ulx_image *img)
 {
     Elf64_Ehdr eh;
@@ -168,6 +218,12 @@ static int load_elf(const char *path, ulx_image *img)
             close(fd);
             return -1;
         }
+        if (ulx_check_fixed_reservation(res, lo, hi - lo, munmap) != 0) {
+            int e = errno;
+            close(fd);
+            errno = e;
+            return -1;
+        }
         img->base = 0;
     } else {
         /* 按最大 p_align 对齐保留整段地址空间（16K/64K 页的库都能装） */
@@ -244,6 +300,7 @@ static int has_opt(char **argv, int from, const char *opt)
     return 0;
 }
 
+#ifndef ULX_CONTRACT_TEST
 int main(int argc, char **argv, char **envp)
 {
     static const char *const libdirs[] = {
@@ -300,7 +357,7 @@ int main(int argc, char **argv, char **envp)
     unsigned long av[64], *sp, *w;
     int na = 0;
     char *stk, *top, *rnd, *execfn;
-    sigset_t none;
+    sigset_t sigsys_only;
 
     if (argc < 3)
         die(2, "用法: libbxroot-ulx.so <ld.so> [ld.so 选项...] <程序> [参数...]", NULL);
@@ -361,27 +418,8 @@ int main(int argc, char **argv, char **envp)
         rnd = top;
         memcpy(rnd, (void *)getauxval(AT_RANDOM), 16);
 
-#define AUX(k, v) do { av[na++] = (unsigned long)(k); av[na++] = (unsigned long)(v); } while (0)
-        if (getauxval(AT_SYSINFO_EHDR))
-            AUX(AT_SYSINFO_EHDR, getauxval(AT_SYSINFO_EHDR));
-        AUX(AT_HWCAP, getauxval(AT_HWCAP));
-        AUX(AT_HWCAP2, getauxval(AT_HWCAP2));
-        AUX(AT_PAGESZ, getauxval(AT_PAGESZ));
-        AUX(AT_CLKTCK, getauxval(AT_CLKTCK));
-        AUX(AT_PHDR, img.phdr);
-        AUX(AT_PHENT, sizeof(Elf64_Phdr));
-        AUX(AT_PHNUM, img.phnum);
-        AUX(AT_BASE, 0);
-        AUX(AT_FLAGS, 0);
-        AUX(AT_ENTRY, img.entry);
-        AUX(AT_UID, getuid());
-        AUX(AT_EUID, geteuid());
-        AUX(AT_GID, getgid());
-        AUX(AT_EGID, getegid());
-        AUX(AT_SECURE, 0);
-        AUX(AT_RANDOM, rnd);
-        AUX(AT_EXECFN, execfn);
-        AUX(AT_NULL, 0);
+        na = ulx_build_auxv(av, &img, (unsigned long)rnd,
+                            (unsigned long)execfn, getauxval);
 
         sp = (unsigned long *)(((unsigned long)top -
                                 (size_t)(1 + nargc + 1 + nenv + 1 + na) * 8) & ~15UL);
@@ -396,10 +434,11 @@ int main(int argc, char **argv, char **envp)
         memcpy(w, av, (size_t)na * 8);
     }
 
-    /* 交出控制权前清空信号掩码（内核 execve 语义是保留掩码，但我们自己
-     * 不应多屏蔽任何东西；SIGSYS 被屏蔽时 TRAP 会直接杀进程） */
-    sigemptyset(&none);
-    sigprocmask(SIG_SETMASK, &none, NULL);
+    /* 像 execve 一样保留调用者的信号掩码；仅沿用原行为解除 SIGSYS 屏蔽，
+     * 让早期处理器继续接收 TRAP。 */
+    if (sigemptyset(&sigsys_only) != 0 || sigaddset(&sigsys_only, SIGSYS) != 0 ||
+        sigprocmask(SIG_UNBLOCK, &sigsys_only, NULL) != 0)
+        die(126, "解除 SIGSYS 屏蔽失败", strerror(errno));
 
     __asm__ volatile("mov sp, %0\n"
                      "mov x0, #0\n"      /* rtld_fini = NULL */
@@ -407,3 +446,4 @@ int main(int argc, char **argv, char **envp)
                      :: "r"(sp), "r"(img.entry) : "memory");
     __builtin_unreachable();
 }
+#endif /* ULX_CONTRACT_TEST */

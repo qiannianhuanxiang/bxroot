@@ -1,15 +1,18 @@
 # Bxroot 顶层 Makefile
-# 构建所有 6 个组件（DSHA bxroot 原生库接口）
+# 构建所有 8 个组件（DSHA bxroot 原生库接口）
 
 CC = aarch64-linux-gnu-gcc-13
 BUILD_DIR = build
 
-# 通用标志
-#
-# ★ 本容器 aarch64 gcc 13.3.0 有**间歇性 ICE**（随机位置的 internal
-#   compiler error）。所以重活请走 ./BUILD_RUNTIME.sh —— 它带重试循环
-#   与 -O2→-O1→-O0 回退。这里的 make 规则是直接编译，ICE 时重跑即可。
-COMMON_CFLAGS = -O2 -Wall -Wextra -D_GNU_SOURCE
+# GCC 13.3.0 在 DSHA 容器里有间歇性 ICE，尤其是 -O2 的 native enter。
+# Make 仍默认 -O2；可显式用 OPT_LEVEL=-O1 构建，不重试或吞掉编译错误。
+# 正式的 runtime 构建走 ./BUILD_RUNTIME.sh（含 profile、元数据与符号验收）。
+OPT_LEVEL ?= -O2
+DEBUG_OPT_LEVEL ?= -O0
+DEBUG_CFLAGS ?=
+# Match the warning gate: the empty feature-macro definition matches units
+# that define it themselves; nonnull checks are intentional in libc hooks.
+COMMON_CFLAGS = $(OPT_LEVEL) -Wall -Wextra -Wformat=2 -Wno-nonnull-compare -Wno-unused-parameter -D_GNU_SOURCE= $(CFLAGS) $(DEBUG_CFLAGS)
 SO_CFLAGS = -shared -fPIC $(COMMON_CFLAGS)
 # ★ 16KB 页对齐（Android 15+ 16KB 内核设备硬要求；DSHA 集成的
 #   调研报告 §六.2 点名缺失）。对静态 launcher 同样需要——
@@ -34,10 +37,10 @@ ULX_LDFLAGS = -static-pie -fPIE -Wl,-z,max-page-size=16384 -Wl,-e,bx_early_start
 # 检查/exec 都发 raw svc，避免再次进入 bxroot 的 exec hook。
 # -ffixed-x18：x18 在 Android 上是平台保留寄存器（shadow call stack），bx-host
 # 不得把活值放在里面跨 svc；runtime 跳板也会保存它，两侧各自守住。
-HOST_CFLAGS = -O2 -Wall -Wextra -D_GNU_SOURCE -ffreestanding -fno-stack-protector -fno-pie -ffixed-x18
+HOST_CFLAGS = $(COMMON_CFLAGS) -ffreestanding -fno-stack-protector -fno-pie -ffixed-x18
 HOST_LDFLAGS = -static -nostdlib -Wl,-z,max-page-size=16384 -Wl,-e,_start
 
-ENTER_CFLAGS = -O2 -Wall -Wextra -D_GNU_SOURCE -DBX_ENTER_NATIVE -ffreestanding -fno-builtin -fno-stack-protector -fPIE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+ENTER_CFLAGS = $(COMMON_CFLAGS) -DBX_ENTER_NATIVE -ffreestanding -fno-builtin -fno-stack-protector -fPIE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
 ENTER_LDFLAGS = -nostdlib -pie -Wl,--dynamic-linker=/system/bin/linker64 -Wl,-e,bx_native_start -Wl,-z,max-page-size=16384 -Wl,--no-undefined
 
 # D4 进程管理层的源目录（proc.c / proc.h）。
@@ -52,26 +55,37 @@ DSHA_PID = 862
 DSHA_LIB_DIR = /proc/$(DSHA_PID)/root/data/app/~~INREEqnMsX1sE4wB1AwTNA==/com.dsh.client-vawFPvwroDwIUExBFG9INw==/lib/arm64
 
 # 目标文件
-TARGETS = \
+RUNTIME_TARGET = $(BUILD_DIR)/libbxroot-runtime.so
+COMPANION_TARGETS = \
 	$(BUILD_DIR)/libbxroot.so \
-	$(BUILD_DIR)/libbxroot-runtime.so \
 	$(BUILD_DIR)/libbxroot-linker.so \
 	$(BUILD_DIR)/libbxroot-bridge.so \
 	$(BUILD_DIR)/libbxroot-stub-loader.so \
 	$(BUILD_DIR)/libbxroot-ulx.so \
 	$(BUILD_DIR)/bx-host \
 	$(BUILD_DIR)/libbxroot-enter.so
+TARGETS = $(RUNTIME_TARGET) $(COMPANION_TARGETS)
 
-.PHONY: all clean install install-dsha debug runtime test test-quick
+.PHONY: all companions check-elf clean install install-dsha debug runtime test test-quick
+.DELETE_ON_ERROR:
 
 all: $(TARGETS)
 
-# 推荐入口：带 ICE 重试与优化级回退的运行时构建（产物同一路径）
+# 与正式 runtime 构建搭配；不覆盖 BUILD_RUNTIME.sh 生成的产物。
+companions: $(COMPANION_TARGETS)
+
+# 检查现有的八件产物：缺件立即报错，不隐式重编或替换被检查的 runtime。
+check-elf:
+	python3 tools/check-arm64-elf.py $(TARGETS)
+
+# 推荐入口：带 ICE 重试与优化级回退的 default 运行时构建。
+# verified 必须显式调用 BUILD_RUNTIME.sh，不覆盖 make 的产物集合。
 runtime:
-	@sh ./BUILD_RUNTIME.sh
+	@CC='$(CC)' BXROOT_PROC_DIR='$(PROC_DIR)' BXROOT_BUILD_PROFILE=default \
+		BXROOT_BUILD_OUTPUT_DIR='$(abspath $(BUILD_DIR))' sh ./BUILD_RUNTIME.sh '$(OPT_LEVEL)'
 
 # === Launcher (静态二进制，伪装为 libbxroot.so) ===
-$(BUILD_DIR)/libbxroot.so: src/launcher/launcher.c src/host/host-world.c src/host/host-world.h src/host/host-common.h
+$(BUILD_DIR)/libbxroot.so: src/launcher/launcher.c src/host/host-world.c src/host/host-world.h src/host/host-common.h src/bind-limits.h src/ldr/early_sigsys.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(COMMON_CFLAGS) $(LAUNCH_LDFLAGS) -o $@ src/launcher/launcher.c src/host/host-world.c
 
@@ -86,7 +100,7 @@ $(BUILD_DIR)/bx-host: src/host/bx-host.c src/host/host-common.h
 	$(CC) $(HOST_CFLAGS) $(HOST_LDFLAGS) -o $@ $<
 
 # === Native return to the original guest session ===
-$(BUILD_DIR)/libbxroot-enter.so: src/host/bx-enter.c src/host/session.c src/host/enter-libc.c src/host/session.h src/host/host-world.h src/host/host-common.h
+$(BUILD_DIR)/libbxroot-enter.so: src/host/bx-enter.c src/host/session.c src/host/enter-libc.c src/host/session.h src/host/host-world.h src/host/host-common.h src/bind-limits.h src/ldr/early_sigsys.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(ENTER_CFLAGS) $(ENTER_LDFLAGS) -o $@ src/host/bx-enter.c src/host/session.c src/host/enter-libc.c
 
@@ -104,7 +118,7 @@ $(BUILD_DIR)/libbxroot-enter.so: src/host/bx-enter.c src/host/session.c src/host
 #   - 链接期还需要一个 __dso_handle（定义在 preload.c 内）：
 #     -nostartfiles 排除了 crtbeginS.o，而 proc.c 的 pthread_atfork
 #     经 libc_nonshared.a 需要它。
-L2S_SRC = src/l2s/l2s.c src/l2s/l2s-runtime.c
+L2S_SRC = src/l2s/l2s.c src/l2s/l2s-runtime.c src/l2s/l2s-count.c src/l2s/l2s-transaction.c
 FR_SRC  = src/runtime/fakeroot.c
 CR_SRC  = src/runtime/crash.c
 SG_SRC  = src/runtime/sigsys.c src/runtime/syscall_guard.c src/runtime/livepatch.c \
@@ -118,17 +132,19 @@ PROC_SRC  = $(PROC_DIR)/proc.c
 # ★ 必须是 =0，不能只写 -DPX_PURE_LOGIC ★（后者会让钩子层声明被跳过
 #   而实现仍编译 → 整片 unknown type name 'px_rtconfig'）
 $(BUILD_DIR)/libbxroot-runtime.so: src/runtime/preload.c src/runtime/config.h \
-        src/l2s/l2s.c src/l2s/l2s.h src/l2s/l2s-runtime.c src/l2s/l2s-runtime.h \
+        $(L2S_SRC) src/l2s/l2s.h src/l2s/l2s-runtime.h src/l2s/l2s-count.h src/l2s/l2s-transaction.h \
         src/runtime/fakeroot.c src/runtime/fakeroot.h \
         src/runtime/crash.c src/runtime/crash.h \
         src/runtime/sigsys.c src/runtime/sigsys.h \
         src/runtime/shm-copyout.h src/runtime/sysvshm.c src/runtime/shm-fork.h \
-        src/runtime/syscall_guard.c src/runtime/syscall_guard.h \
+        src/runtime/syscall_guard.c src/runtime/syscall_guard.h src/runtime/l2s-flags.h \
         src/runtime/livepatch.c src/runtime/livepatch.h \
-        src/runtime/static_exec.c src/runtime/static_exec.h \
+        src/runtime/static_exec.c src/runtime/static_exec.h src/runtime/seccomp_fallback.c \
+        src/runtime/termux_compat.h \
         src/host/host-world.c src/host/host-world.h src/host/host-common.h \
         src/host/session.c src/host/session.h src/host/native-session.c \
-        $(PROC_SRC) $(PROC_DIR)/proc.h
+        src/bind-limits.h src/proc/bxroot-hooks.ver $(PROC_SRC) $(PROC_DIR)/proc.h \
+        $(PROC_DIR)/tramp-config.h
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(SO_CFLAGS) -Isrc/l2s -I$(PROC_DIR) -Isrc/host -DFAKEROOT_PURE_LOGIC \
 	    -DPX_PURE_LOGIC=0 \
@@ -137,19 +153,23 @@ $(BUILD_DIR)/libbxroot-runtime.so: src/runtime/preload.c src/runtime/config.h \
 	    $(PROC_SRC) $(SO_LDFLAGS)
 
 # === Linker (dlopen/dlsym 拦截) ===
-$(BUILD_DIR)/libbxroot-linker.so: src/linker/linker.c
+$(BUILD_DIR)/libbxroot-linker.so: src/linker/linker.c src/proc/bxroot-hooks.ver
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(SO_CFLAGS) -o $@ src/linker/linker.c $(SO_LDFLAGS)
 
 # === Bridge (host/guest 桥接) ===
-$(BUILD_DIR)/libbxroot-bridge.so: src/bridge/bridge.c
+$(BUILD_DIR)/libbxroot-bridge.so: src/bridge/bridge.c src/proc/bxroot-hooks.ver
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(SO_CFLAGS) -o $@ src/bridge/bridge.c $(SO_LDFLAGS)
 
 # === Stub Loader (静态程序加载器) ===
-$(BUILD_DIR)/libbxroot-stub-loader.so: src/stub-loader/stub-loader.c
+$(BUILD_DIR)/libbxroot-stub-loader.so: src/stub-loader/stub-loader.c src/proc/bxroot-hooks.ver
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(SO_CFLAGS) -o $@ src/stub-loader/stub-loader.c $(SO_LDFLAGS)
+
+# A change to compiler flags or recipes must invalidate existing artifacts.
+# Add this after the build rules so their first prerequisite remains the source.
+$(TARGETS): Makefile
 
 # === 安装到本地测试目录 ===
 INSTALL_DIR = /data/local/tmp/bxroot
@@ -184,16 +204,15 @@ install-dsha: all
 
 # === 清理 ===
 clean:
-	rm -f $(BUILD_DIR)/libbxroot.so $(BUILD_DIR)/libbxroot-ulx.so
-	rm -f $(BUILD_DIR)/bx-host
-	rm -f $(BUILD_DIR)/libbxroot-enter.so
-	rm -f $(BUILD_DIR)/libbxroot-*.so
+	rm -f -- $(TARGETS)
 	@echo "清理完成"
 
 # === 调试版本 ===
-debug: CFLAGS += -DBXROOT_VERBOSE=1 -g
-debug: clean
-debug: all
+# 并行 make 中 clean/all 不能是并列前置目标。构建阶段仍用 jobserver 并行。
+# 调试默认 -O0，便于单步且规避 GCC 13 优化时的 ICE；可显式覆盖 DEBUG_OPT_LEVEL。
+debug:
+	$(MAKE) clean
+	$(MAKE) all OPT_LEVEL='$(DEBUG_OPT_LEVEL)' DEBUG_CFLAGS='-DBXROOT_VERBOSE=1 -g'
 
 # === 测试 ===
 #

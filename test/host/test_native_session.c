@@ -1,4 +1,5 @@
 /* V3 native-session regression: actual backend, fresh exec for each case.
+ * Bind-count cases exec this fixture again with the published session fd.
  * No runtime preload, Android bridge, network, or native entry execution.
  * SPDX-License-Identifier: MIT */
 #ifndef _GNU_SOURCE
@@ -21,9 +22,11 @@ extern char **environ;
 bxroot_config_t g_config;
 static const char *case_name;
 static int checks;
-static char physical_root[BX_SESSION_PATH];
-static char *bind_hosts[BX_SESSION_MAX_BINDS], *bind_guests[BX_SESSION_MAX_BINDS];
-static int bind_ro[BX_SESSION_MAX_BINDS];
+static char fixture_root[BX_SESSION_PATH], physical_root[BX_SESSION_PATH];
+/* Reserve a real 65th slot to test producer rejection without an OOB read. */
+enum { OVERFLOW_BIND_COUNT = 65 };
+static char *bind_hosts[OVERFLOW_BIND_COUNT], *bind_guests[OVERFLOW_BIND_COUNT];
+static int bind_ro[OVERFLOW_BIND_COUNT];
 static char **initial_env;
 static size_t initial_count;
 #define SENTINEL_ONE ((char *)(uintptr_t)0x51a7)
@@ -71,7 +74,10 @@ static int fixture(void)
         "BXROOT_FAKE_UID=1234", "BXROOT_FAKE_GID=2345", NULL
     };
     char tmp[BX_SESSION_PATH]; size_t i; long rc;
-    CHECK(bx_session_raw(SYS_getcwd, (long)physical_root, sizeof(physical_root), 0, 0, 0, 0) > 0);
+    CHECK(bx_session_raw(SYS_getcwd, (long)fixture_root, sizeof(fixture_root), 0, 0, 0, 0) > 0);
+    CHECK(snprintf(physical_root, sizeof(physical_root), "%s/rootfs", fixture_root) < (int)sizeof(physical_root));
+    rc = bx_session_raw(SYS_mkdirat, AT_FDCWD, (long)physical_root, 0700, 0, 0, 0);
+    CHECK(rc == 0 || (rc < 0 && errno == EEXIST));
     memset(&g_config, 0, sizeof(g_config));
     g_config.rootfs = physical_root;
     g_config.tmp_dir = (char *)"/tmp";
@@ -100,7 +106,7 @@ static int fixture(void)
 static int add_config_bind(const char *host, const char *guest, int ro)
 {
     int n = g_config.bind_count;
-    CHECK(n < BX_SESSION_MAX_BINDS);
+    CHECK((size_t)n < sizeof(bind_hosts) / sizeof(bind_hosts[0]));
     bind_hosts[n] = strdup(host); bind_guests[n] = strdup(guest); bind_ro[n] = ro;
     CHECK(bind_hosts[n] != NULL && bind_guests[n] != NULL);
     g_config.bind_count++;
@@ -140,9 +146,102 @@ static int active_snapshot(bx_session *s)
     CHECK(bx_session_read(fd, s) == 0);
     return 0;
 }
+static int bind_paths(int number, char host[BX_SESSION_PATH], char guest[32])
+{
+    /* Distinct paths allow order and reverse-translation checks. */
+    CHECK(snprintf(host, BX_SESSION_PATH, "%s/host-bind-%02d", fixture_root, number) < BX_SESSION_PATH);
+    CHECK(snprintf(guest, 32, "/bound-%02d", number) < 32);
+    return 0;
+}
+static int populate_binds(int count)
+{
+    for (int i = 1; i <= count; i++) {
+        char host[BX_SESSION_PATH], guest[32];
+        if (bind_paths(i, host, guest) || add_config_bind(host, guest, !(i & 1))) return 1;
+    }
+    return 0;
+}
+static int run_bind_case(int count)
+{
+    CHECK(populate_binds(count) == 0);
+    bx_native_session_capture();
+    if (count == OVERFLOW_BIND_COUNT) {
+        /* The CLI/runtime parser reject this first; still reject if a caller
+           constructs an oversized effective bind vector directly. */
+        CHECK(bx_native_session_init() == -1 && errno == E2BIG);
+        CHECK(same_string(getenv("BXROOT_SESSION_FD"), ""));
+        CHECK(bx_native_session_value("BXROOT_SESSION_FD") == NULL);
+        return 0;
+    }
+
+    CHECK(bx_native_session_init() == 0);
+    CHECK(same_string(lookup(initial_env, "BXROOT_SESSION_FD"), bx_native_session_value("BXROOT_SESSION_FD")));
+    /* Keep the published environment but replace the whole process image:
+       the receiver must read the same fd, not recover from static state. */
+    char *next[] = {(char *)"/proc/self/exe", (char *)"--after-exec", (char *)case_name, NULL};
+    execv(next[0], next);
+    CHECK(!"next exec failed");
+    return 1;
+}
+static int check_inherited_binds(int count)
+{
+    const int required_seals = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    const char *number = getenv("BXROOT_SESSION_FD");
+    int fd = bx_session_fd_number(number), flags;
+    bx_session s;
+    char expected[BX_SESSION_PATH], path[BX_SESSION_PATH], guest[32];
+
+    CHECK(fd >= 3);
+    flags = fcntl(fd, F_GETFD);
+    CHECK(flags >= 0 && !(flags & FD_CLOEXEC));
+    flags = fcntl(fd, F_GET_SEALS);
+    CHECK(flags >= 0 && (flags & required_seals) == required_seals);
+    bx_session_init(&s);
+    CHECK(bx_session_read(fd, &s) == 0);
+    CHECK(s.nb == (size_t)count);
+
+    if (fixture() || populate_binds(count)) return 1;
+    CHECK(same_string(bx_session_get(&s, "BXROOT_ROOTFS"), physical_root));
+    CHECK(same_string(bx_session_get(&s, "_GUEST_PATH"), "/guest/bin:/guest tools"));
+    for (int i = 0; i < count; i++) {
+        CHECK(same_string(s.binds[i].host, bind_hosts[i]));
+        CHECK(same_string(s.binds[i].guest, bind_guests[i]));
+        CHECK(s.binds[i].ro == (unsigned)bind_ro[i]);
+    }
+    /* Exercise mapping, not just serialization, for the highest index. */
+    CHECK(snprintf(guest, sizeof(guest), "%s/probe", bind_guests[count - 1]) < (int)sizeof(guest));
+    CHECK(snprintf(expected, sizeof(expected), "%s/probe", bind_hosts[count - 1]) < (int)sizeof(expected));
+    CHECK(bx_session_raw(SYS_mkdirat, AT_FDCWD, (long)bind_hosts[count - 1], 0700, 0, 0, 0) == 0);
+    CHECK(bx_session_to_host(&s, guest, "/", path, sizeof(path)) == 0);
+    CHECK(same_string(path, expected));
+    CHECK(bx_session_to_guest(&s, expected, path, sizeof(path)) == 0);
+    CHECK(same_string(path, guest));
+    CHECK(same_string(bx_session_get(&s, "_SHM_GUEST"), "/dev/shm"));
+    CHECK(snprintf(expected, sizeof(expected), "%s/tmp/.bxroot-shm", physical_root) < (int)sizeof(expected));
+    CHECK(same_string(bx_session_get(&s, "_SHM_HOST"), expected));
+    CHECK(bx_session_to_host(&s, "/dev/shm", "/", path, sizeof(path)) == 0);
+    CHECK(same_string(path, expected));
+    bx_session_dispose(&s);
+
+    /* Reattach, still using the original descriptor, under fresh runtime state. */
+    if (install_fd(fd)) return 1;
+    bx_native_session_capture();
+    CHECK(bx_native_session_init() == 0);
+    CHECK(bx_session_fd_number(bx_native_session_value("BXROOT_SESSION_FD")) == fd);
+    CHECK(close(fd) == 0);
+    return 0;
+}
+static int bind_count_case(const char *name)
+{
+    if (!strcmp(name, "binds-16")) return 16;
+    if (!strcmp(name, "binds-17")) return 17;
+    if (!strcmp(name, "binds-64")) return 64;
+    if (!strcmp(name, "binds-65-rejected")) return OVERFLOW_BIND_COUNT;
+    return 0;
+}
 static int run_case(const char *name)
 {
-    bx_session s; const char *value; int fd, second, rc, i; char expected[BX_SESSION_PATH], path[BX_SESSION_PATH];
+    bx_session s; const char *value; int fd, second, rc, i, count;
     if (fixture()) return 1;
     if (!strcmp(name, "disabled-default") || !strcmp(name, "disabled-zero")) {
         if (!strcmp(name, "disabled-default")) CHECK(unsetenv("BXROOT_REENTRY") == 0);
@@ -264,21 +363,8 @@ static int run_case(const char *name)
         }
         bx_session_dispose(&s); return 0;
     }
-    if (!strcmp(name, "shm-with-16-binds")) {
-        for (i = 0; i < BX_SESSION_MAX_BINDS; i++) {
-            char guest[32]; snprintf(guest, sizeof(guest), "/bound-%02d", i);
-            if (add_config_bind(physical_root, guest, i & 1)) return 1;
-        }
-        bx_native_session_capture(); CHECK(bx_native_session_init() == 0);
-        if (active_snapshot(&s)) return 1;
-        CHECK(s.nb == BX_SESSION_MAX_BINDS);
-        CHECK(same_string(bx_session_get(&s, "_SHM_GUEST"), "/dev/shm"));
-        CHECK(snprintf(expected, sizeof(expected), "%s/tmp/.bxroot-shm", physical_root) < (int)sizeof(expected));
-        CHECK(same_string(bx_session_get(&s, "_SHM_HOST"), expected));
-        CHECK(bx_session_to_host(&s, "/dev/shm", "/", path, sizeof(path)) == 0);
-        CHECK(!strcmp(path, expected));
-        bx_session_dispose(&s); return 0;
-    }
+    count = bind_count_case(name);
+    if (count) return run_bind_case(count);
     if (!strcmp(name, "missing-loader")) {
         CHECK(unsetenv("PROROOT_TRAMPOLINE_PATH") == 0);
         CHECK(unsetenv("PROROOT_LINKER_PATH") == 0);
@@ -306,13 +392,18 @@ int main(int argc, char **argv)
         "disabled-default", "disabled-zero", "capture-publish", "empty-fd-init",
         "explicit-guest-path", "attach-same-bind", "attach-extra-bind", "attach-root-diff",
         "attach-ro-diff", "attach-cloexec", "fd-close", "fd-reuse", "active-cloexec",
-        "ordinary-env-300", "shm-with-16-binds", "missing-loader", "missing-entry", "relative-entry"
+        "ordinary-env-300", "binds-16", "binds-17", "binds-64", "binds-65-rejected",
+        "missing-loader", "missing-entry", "relative-entry"
     };
     size_t i; int failed = 0;
-    if (argc == 3 && !strcmp(argv[1], "--case")) {
-        int rc;
-        case_name = argv[2]; rc = run_case(case_name);
-        printf("CASE: %s %s checks=%d\n", case_name, rc ? "FAIL" : "PASS", checks);
+    if (argc == 3 && (!strcmp(argv[1], "--case") || !strcmp(argv[1], "--after-exec"))) {
+        int rc, count, after_exec = !strcmp(argv[1], "--after-exec");
+        case_name = argv[2];
+        count = bind_count_case(case_name);
+        if (after_exec && (count == 0 || count == OVERFLOW_BIND_COUNT)) return 2;
+        rc = after_exec ? check_inherited_binds(count) : run_case(case_name);
+        printf("CASE: %s %s checks=%d%s\n", case_name, rc ? "FAIL" : "PASS", checks,
+               after_exec ? " (after exec)" : "");
         return rc;
     }
     if (argc != 2 || chdir(argv[1])) { perror("native-session fixture cwd"); return 2; }

@@ -42,6 +42,8 @@ bridge 直接加载调用者应提供 `BXROOT_ENTER`、`BXROOT_SESSION_FD=""` �
 
 会话协议以 `BXSESS3`、版本和长度标记，采用小端记录，不含进程内指针。实际 rootfs、bind/只读标志、fakeroot/l2s 配置、加载链及两套环境通过封印 memfd 保存。内容写入后加 `F_SEAL_SEAL|SHRINK|GROW|WRITE`，再发布只读可继承 fd；读取用 `pread`，不共享可变 offset。
 
+launcher 与回入口会话共用 64 条 bind 上限，与当前 runtime 的上限一致。`BXROOT_BINDS` 环境条目仍受 16 KiB 限制，外部 `PROROOT_CFG_FD` 格式仍最多 32 条，这两个限制与会话条数是独立的。`BXSESS3` 的记录编码和版本不变，更新后的组件能读旧会话；旧回入口仍会拒绝超过 16 条的会话，部署时请成套更新 launcher、runtime 和回入口。
+
 runtime 精确比对 rootfs 与有效 bind，记录会话 fd 的 dev/inode，拒绝关闭后被其他文件复用的 fd；在跨 exec 之前恢复会话 fd 的可继承状态。调用者若通过 spawn file-actions 等主动关闭会话 fd，回入口会失败，不能凭父 PID 重建配置。
 
 host 环境清理 guest 的加载变量，仅显式加入 `BXROOT_ENTER`、`BXROOT_SESSION_FD`。回入口继承调用现场普通变量，再恢复 guest PATH/HOME/TMPDIR、loader、bind、cwd 与标记。独立 `bx-host` 已取消 128 项环境截断，并采用 host HOME/TMPDIR 配置或当前实际 cwd。

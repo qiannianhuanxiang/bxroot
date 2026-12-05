@@ -119,10 +119,14 @@ __attribute__((weak))
 int bxroot_sysvshm_emulate(long sc, unsigned long a0, unsigned long a1,
                            unsigned long a2, long *x0);
 
+__attribute__((weak))
+int bxroot_l2s_transaction_preserve_fd(int fd);
+
 static int sx_preserve_internal_exec_fd(int fd)
 {
-    return bxroot_sysvshm_anchor_fd != NULL &&
-           bxroot_sysvshm_anchor_fd() == fd;
+    return (bxroot_sysvshm_anchor_fd != NULL && bxroot_sysvshm_anchor_fd() == fd) ||
+           (bxroot_l2s_transaction_preserve_fd != NULL &&
+            bxroot_l2s_transaction_preserve_fd(fd));
 }
 
 /* 新程序的 guest 视角可执行路径（来自 envp 的 BXROOT_GUEST_EXE），答 /proc/self/exe 用。 */
@@ -1295,8 +1299,8 @@ static int sx_thread_count(void)
     return p ? atoi(p + 8) : 99;
 }
 
-/* 模拟 execve 对进程状态的重置：信号处理、CLOEXEC 描述符 */
-static void sx_reset_process_state(void)
+/* 模拟 execve 对进程状态的重置：信号处理、CLOEXEC 描述符。掩码错误返回 -errno。 */
+static long sx_reset_process_state(const uint64_t *incoming_mask)
 {
     if (bxroot_sysvshm_exec_reset != NULL)
         bxroot_sysvshm_exec_reset();
@@ -1327,25 +1331,6 @@ static void sx_reset_process_state(void)
         sa.flags = 4 /* SA_SIGINFO */;
         SC(SYS_rt_sigaction, 31, &sa, 0, 8);
     }
-    /*
-     * ★ 整体清空信号掩码（缺陷修复，2026-10-18 第五轮）★
-     *
-     * execve 会**丢弃**调用方的信号掩码（新进程从空集开始）。原写法只
-     * SIG_UNBLOCK 了 31（SIGSYS），父进程屏蔽的 SIGUSR1/SIGTERM 等全部
-     * 被继承下去：实测经 px_static_exec 启动的 guest 读到
-     * SIGUSR1=1 SIGTERM=1，而 shell 直接 exec 的是 0/0；决定性后果是
-     * guest 里 raise(SIGTERM) 被挂起、进程**杀不掉**（rc=0），依赖
-     * SIGCHLD/超时 kill 的监督逻辑会一起挂住。
-     *
-     * SIG_SETMASK(=2) 传全零集合等价于 execve 的清空语义，SIGSYS 自然
-     * 也在未阻塞集合里，无需再单独 UNBLOCK。
-     */
-    {
-        unsigned long empty_mask[2] = { 0, 0 };
-
-        SC(SYS_rt_sigprocmask, 2 /* SIG_SETMASK */, empty_mask, 0, 8);
-    }
-
     /* execve 会关闭备用信号栈；runtime 的 crash.c 装了 altstack，静态程序不该跑在它上面 */
     {
         struct { void *sp; int flags; unsigned long size; } ss;
@@ -1355,12 +1340,39 @@ static void sx_reset_process_state(void)
     }
 
     /*
-     * 关闭全部 FD_CLOEXEC 描述符，含 fd>=1024（RLIMIT_NOFILE 可到 1M）。
-     * 优先 close_range(…, CLOSE_RANGE_CLOEXEC 不适用，这里要「只关带标志的」)：
-     * 先按 3..1023 逐个判，再用 close_range 的 UNSHARE 不可用，故对 >=1024 读
-     * /proc/self/fd 枚举。
+     * Linux execve 保留线程的信号掩码。这里只沿用 SIGSYS 例外（早期处理器
+     * 必须能接收 TRAP）。重叠重装时要恢复临时全屏蔽前的掩码；不重叠时
+     * 只解除 SIGSYS，不读写任何其它位。使用 8 字节内核掩码，不走 libc 钩子。
      */
-    for (fd = 3; fd < 1024; fd++) {
+    {
+        uint64_t mask = UINT64_C(1) << (SIGSYS - 1);
+        int how = SIG_UNBLOCK;
+        long r;
+
+        if (incoming_mask != NULL) {
+            mask = *incoming_mask & ~mask;
+            how = SIG_SETMASK;
+        }
+        r = SC(SYS_rt_sigprocmask, how, &mask, 0, sizeof mask);
+        if (r != 0) {
+            uint64_t current;
+
+            /* A rejected disjoint update is harmless only if a readback
+             * proves that SIGSYS was already unblocked. Never retry the
+             * update or waive an overlap restore failure. */
+            if (incoming_mask != NULL ||
+                SC(SYS_rt_sigprocmask, SIG_BLOCK, 0, &current, sizeof current) != 0 ||
+                (current & mask) != 0)
+                return r;
+        }
+    }
+
+    /*
+     * Like execve, close flagged descriptors even in standard slots 0..2.
+     * Scan 0..1023 directly and enumerate higher descriptors via /proc/self/fd;
+     * unflagged descriptors and explicitly preserved internal fds stay open.
+     */
+    for (fd = 0; fd < 1024; fd++) {
         long fl = SC(SYS_fcntl, fd, F_GETFD, 0, 0);
         if (fl >= 0 && (fl & FD_CLOEXEC) && !sx_preserve_internal_exec_fd(fd))
             SC(SYS_close, fd, 0, 0, 0);
@@ -1373,23 +1385,35 @@ static void sx_reset_process_state(void)
             while ((n = SC(SYS_getdents64, dfd, dbuf, sizeof dbuf, 0)) > 0) {
                 long off = 0;
                 while (off < n) {
-                    unsigned short reclen = *(unsigned short *)(void *)(dbuf + off + 16);
+                    /* linux_dirent64: d_reclen at byte 16, d_name at 19. */
+                    unsigned short reclen;
+                    if (n - off < 20)
+                        break;
+                    memcpy(&reclen, dbuf + off + 16, sizeof reclen);
+                    if (reclen < 20 || reclen > n - off)
+                        break;
                     const char *nm = dbuf + off + 19;
-                    long v = 0;
-                    int digits = 0;
-                    while (*nm >= '0' && *nm <= '9') { v = v * 10 + (*nm - '0'); nm++; digits++; }
-                    if (digits && *nm == '\0' && v >= 1024 && v != dfd) {
+                    const char *end = dbuf + off + reclen;
+                    int v = 0;
+                    while (nm < end && *nm >= '0' && *nm <= '9') {
+                        int digit = *nm - '0';
+                        if (v > (INT_MAX - digit) / 10)
+                            break;
+                        v = v * 10 + digit;
+                        nm++;
+                    }
+                    if (nm < end && *nm == '\0' && v >= 1024 && v != dfd) {
                         long fl = SC(SYS_fcntl, v, F_GETFD, 0, 0);
-                        if (fl >= 0 && (fl & FD_CLOEXEC) && !sx_preserve_internal_exec_fd((int)v))
+                        if (fl >= 0 && (fl & FD_CLOEXEC) && !sx_preserve_internal_exec_fd(v))
                             SC(SYS_close, v, 0, 0, 0);
                     }
-                    if (reclen == 0) break;
                     off += reclen;
                 }
             }
             SC(SYS_close, dfd, 0, 0, 0);
         }
     }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1456,10 +1480,11 @@ static int sx_range_free_except(unsigned long lo, unsigned long hi,
 
 /*
  * 把 host/argv0/argv/envp 整体深拷贝进一块新 mmap（拆旧映像前必须做：
- * 字符串常量可能就在旧映像的 .rodata 里）。这块内存交给新程序，不回收。
+ * 字符串常量可能就在旧映像的 .rodata 里）。新 argv 指向映射起点；仅在拆前
+ * 放弃时用 copy_bytes 回收，成功路径沿用原生命周期。
  */
 static int sx_deep_copy_args(const char **host, const char **argv0,
-                             char *const **argv, char *const **envp)
+                             char *const **argv, char *const **envp, size_t *copy_bytes)
 {
     size_t na = 0, ne = 0, bytes, i;
     char **nv, **nenv, *s;
@@ -1489,6 +1514,7 @@ static int sx_deep_copy_args(const char **host, const char **argv0,
 #undef SX_DUP
     *argv = nv;
     *envp = (ev != NULL) ? nenv : NULL;
+    *copy_bytes = bytes;
     return 0;
 }
 
@@ -1496,18 +1522,24 @@ static int px_static_exec_inner(const char *host, const char *argv0, char *const
                                 char *const envp[], int *past_ponr);
 
 /*
- * 拆掉旧映像之后再失败就回不去了（调用者的代码已经没了）——与内核 execve
- * 过了不可回头点之后的语义一致：进程只能死。裸 svc 写一句再 exit_group。
+ * 拆掉旧映像或开始不可逆的进程状态重置后，不能再把控制权交还调用者。
+ * 拆前放弃但无法确认已恢复原掩码时也不能安全回退。保留原来的裸 svc 诊断及退出。
  */
 int px_static_exec(const char *host, const char *argv0, char *const argv[], char *const envp[])
 {
+#if !defined(__aarch64__)
+    /* Reject before inspecting an AArch64 image or changing process state. */
+    errno = ENOSYS;
+    return -1;
+#endif
     int past_ponr = 0;
     int rc = px_static_exec_inner(host, argv0, argv, envp, &past_ponr);
 
     if (rc != 0 && past_ponr) {
-        static const char msg[] = "bxroot: static_exec failed after replacing the old image\n";
+        static const char msg[] = "bxroot: static_exec failed; cannot resume the old image\n";
         (void)sx_sc6(SYS_write, 2, (long)msg, sizeof msg - 1, 0, 0, 0);
         (void)sx_sc6(SYS_exit_group, 127, 0, 0, 0, 0, 0);
+        _exit(127);
     }
     return rc;
 }
@@ -1523,6 +1555,9 @@ static int px_static_exec_inner(const char *host, const char *argv0, char *const
     char *stk, *top, *rnd, *execfn;
     char **sa, **se;
     unsigned long tls;
+    uint64_t incoming_mask;
+    const uint64_t *restore_mask = NULL;
+    long mask_rc;
     const char *v = getenv("BXROOT_VERBOSE");
     int verbose = (v != NULL && v[0] != '\0' && v[0] != '0');
 
@@ -1548,25 +1583,50 @@ static int px_static_exec_inner(const char *host, const char *argv0, char *const
         int e = errno;
         unsigned long tlo, thi, ps = (unsigned long)getpagesize();
         unsigned long vz = ((unsigned long)(4096 * SX_VENEER_SIZE) + ps - 1) & ~(ps - 1);
+        size_t copy_bytes;
 
         sx_unload(img);
         /*
          * 静态程序 exec 静态程序：冲突**只**来自我们自己装的旧映像时，像内核
          * execve 一样拆掉它再装。先探测目标范围，再确认除旧映像外全空，
-         * 然后深拷贝参数、屏蔽全部信号（旧处理器指向旧映像，
-         * sx_reset_process_state 复位处理器后才清空掩码），最后 munmap。
+         * 然后深拷贝参数、临时屏蔽信号（旧处理器可能指向旧映像），最后 munmap。
          */
         if (e == EEXIST && sx_cur_len != 0 &&
             sx_probe_exec_range(host, &tlo, &thi) &&
             tlo < sx_cur_base + sx_cur_len && thi + vz > sx_cur_base &&
             sx_range_free_except(tlo, thi + vz, sx_cur_base, sx_cur_base + sx_cur_len) &&
-            sx_deep_copy_args(&host, &argv0, &argv, &envp) == 0) {
-            unsigned long all[2] = { ~0UL, ~0UL };
+            sx_deep_copy_args(&host, &argv0, &argv, &envp, &copy_bytes) == 0) {
+            const uint64_t all = UINT64_MAX;
+            long r = SC(SYS_rt_sigprocmask, SIG_SETMASK, &all, &incoming_mask,
+                        sizeof incoming_mask);
 
-            SC(SYS_rt_sigprocmask, 2 /* SIG_SETMASK */, all, 0, 8);
-            (void)sx_sc6(SYS_munmap, (long)sx_cur_base, (long)sx_cur_len, 0, 0, 0, 0);
-            sx_cur_base = sx_cur_len = 0;
+            /*
+             * 屏蔽失败不能拆旧映像。Linux 先改掩码、再拷出 oldset；即使
+             * oldset 在栈上，遇 EFAULT 也不能按掩码未改处理。
+             * munmap 失败则先恢复原掩码（包括 SIGSYS）。
+             */
+            if (r == -EFAULT)
+                *past_ponr = 1;                 /* 无法确认掩码仍是原值 */
+            if (r == 0) {
+                r = SC(SYS_munmap, sx_cur_base, sx_cur_len, 0, 0);
+                if (r != 0) {
+                    long rr = SC(SYS_rt_sigprocmask, SIG_SETMASK, &incoming_mask, 0,
+                                 sizeof incoming_mask);
+                    if (rr != 0) {
+                        *past_ponr = 1;         /* 无法安全地恢复调用者状态 */
+                        r = rr;
+                    }
+                }
+            }
+            if (r != 0) {
+                SC(SYS_munmap, argv, copy_bytes, 0, 0);
+                free(img);
+                errno = (int)-r;
+                return -1;
+            }
             *past_ponr = 1;
+            sx_cur_base = sx_cur_len = 0;
+            restore_mask = &incoming_mask;
             if (verbose && bxroot_log != NULL)
                 bxroot_log("static_exec: 已拆除旧静态映像，重装 %s", host);
             if (sx_load(host, img, 4096 * SX_VENEER_SIZE) != 0) {
@@ -1810,7 +1870,13 @@ static int px_static_exec_inner(const char *host, const char *argv0, char *const
             if (strcmp(envp[k3], "BXROOT_SECCOMP_FALLBACK=1") == 0)
                 sx_sfb_want = 1;
     }
-    sx_reset_process_state();
+    mask_rc = sx_reset_process_state(restore_mask);
+    if (mask_rc != 0) {
+        /* 新栈已就绪，SHM 和信号处置已重置；即使未拆旧映像也不能回退。 */
+        *past_ponr = 1;
+        errno = (int)-mask_rc;
+        return -1;
+    }
 
 #if defined(__aarch64__)
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tls));
