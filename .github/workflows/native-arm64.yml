@@ -9,7 +9,11 @@ permissions:
 
 jobs:
   native-arm64:
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ubuntu-22.04-arm, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.image }}
     timeout-minutes: 30
     env:
       CI: "true"
@@ -62,6 +66,11 @@ jobs:
             if grep -q '^REFUSED: cannot check DSHA/Android filesystem marker .*Permission denied' "$log"; then
               reason="$reason: permission denied"
             fi
+            if grep -q '^REFUSED: cannot check DSHA/Android filesystem marker /root/\.dsh/\.bridge_headers:' "$log"; then
+              reason="$reason (/root DSHA marker)"
+            elif grep -q '^REFUSED: cannot check DSHA/Android filesystem marker /apex:' "$log"; then
+              reason="$reason (/apex Android marker)"
+            fi
           elif grep -qF 'REFUSED: cannot validate process ancestry:' "$log"; then
             reason='Cannot validate process ancestry (native safety guard refused execution)'
           elif grep -q '^REFUSED:' "$log"; then
@@ -75,7 +84,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: native-arm64-evidence
+          name: native-arm64-evidence-${{ matrix.image }}
           path: |
             ${{ runner.temp }}/bxroot-native-ci-results/**/*.log
             ${{ runner.temp }}/bxroot-native-ci-results/**/results.txt
