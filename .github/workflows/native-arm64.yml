@@ -49,7 +49,28 @@ jobs:
         shell: bash
         run: |
           export BXROOT_NATIVE_CI_OUTPUT="$RUNNER_TEMP/bxroot-native-ci-results"
-          sh test/RUN_NATIVE_CI.sh run 2>&1 | tee "$BXROOT_NATIVE_CI_OUTPUT/run.log"
+          log="$BXROOT_NATIVE_CI_OUTPUT/run.log"
+          if sh test/RUN_NATIVE_CI.sh run 2>&1 | tee "$log"; then
+            exit 0
+          else
+            result=("${PIPESTATUS[@]}")
+          fi
+          # Publish a bounded diagnosis via check annotations, without copying
+          # arbitrary probe output or relying on access to the log artifact.
+          if grep -qF 'REFUSED: cannot check DSHA/Android filesystem marker ' "$log"; then
+            reason='Filesystem marker inspection failed (native safety guard refused execution)'
+            if grep -q '^REFUSED: cannot check DSHA/Android filesystem marker .*Permission denied' "$log"; then
+              reason="$reason: permission denied"
+            fi
+          elif grep -qF 'REFUSED: cannot validate process ancestry:' "$log"; then
+            reason='Cannot validate process ancestry (native safety guard refused execution)'
+          elif grep -q '^REFUSED:' "$log"; then
+            reason='Native runner refused execution; see run.log'
+          else
+            reason='Native regression did not pass; see results.txt and run.log'
+          fi
+          echo "::error title=Native ARM64 regression::$reason; runner exit=${result[0]}, log writer exit=${result[1]}"
+          exit 1
       - name: Preserve test evidence
         if: always()
         uses: actions/upload-artifact@v4
