@@ -493,6 +493,27 @@ static int g_fix_symlink_size = 0;
  */
 #define BXROOT_WORKDIR_DONE_ENV "BXROOT_WORKDIR_DONE"
 
+/* Bash exports getenv(), which can read a different environment from libc
+ * during preload initialization. Inspect the libc environment vector directly
+ * before any constructor code can rebuild it. An empty value still counts as
+ * present, just as it did with the getenv() guard. */
+static int bxroot_startup_workdir_done(void) {
+    static const char prefix[] = BXROOT_WORKDIR_DONE_ENV "=";
+    extern char **environ;
+    for (char **p = environ; p != NULL && *p != NULL; ++p) {
+        if (strncmp(*p, prefix, sizeof(prefix) - 1) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* Do not depend on setenv() changing the startup envp imported by a shell.
+ * The proc hooks carry this process-local state into subsequent guest execs. */
+static int g_workdir_initialized;
+__attribute__((visibility("hidden"))) int bxroot_workdir_initialized(void) {
+    return g_workdir_initialized;
+}
+
 /* 全局配置实例 */
 bxroot_config_t g_config = {0};
 
@@ -14660,6 +14681,8 @@ static void constructor(void) {
     if (getenv("BXROOT_NO_AUTORUN") != NULL)
         return;
 
+    const int inherited_workdir_done = bxroot_startup_workdir_done();
+
     /* Before this constructor rebuilds environ: bash imports original envp. */
     {
         extern void bx_native_session_capture(void) __attribute__((weak));
@@ -14911,7 +14934,7 @@ static void constructor(void) {
      * 这与参考实现一致：proot 只在启动 tracee 时应用 -w，不会在每次
      * execve 时重置子进程的工作目录。
      */
-    if (g_config.workdir && getenv(BXROOT_WORKDIR_DONE_ENV) == NULL) {
+    if (g_config.workdir && !inherited_workdir_done) {
         char translated[MAX_PATH_LEN];
         const char *target = NULL;
 
@@ -15064,6 +15087,7 @@ static void constructor(void) {
             setenv(BXROOT_WORKDIR_DONE_ENV, "1", 1);
         }
     }
+    g_workdir_initialized = g_config.workdir != NULL || inherited_workdir_done;
     {
         extern int bx_native_session_init(void) __attribute__((weak));
         if (bx_native_session_init != NULL && bx_native_session_init() < 0) {

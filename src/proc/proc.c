@@ -28,6 +28,7 @@
 #pragma weak bx_host_world_exec_mapped
 #pragma weak bx_host_world_init_path
 #pragma weak bx_host_world_guest_path
+extern int bxroot_workdir_initialized(void) __attribute__((weak, visibility("hidden")));
 __attribute__((noinline))
 static int px_host_has_entry(void (*fn)(void))
 {
@@ -3859,14 +3860,15 @@ static int px_build_forced(const px_rtconfig *cfg, px_env_kv *kv, size_t cap,
  *   px_build_forced  最多 8 条（含 BXROOT_ULX_PATH / BXROOT_ULX_LDSO）
  *   AUTO_HOST 分支   2 条（PATH + BXROOT_AUTO_HOST）+ 13 个透传名 = 15
  *   native session   最多 4 条（BXROOT_SESSION_FD/ENTER/REENTRY/GUEST_PATH）
- *   合计最坏 27 条
+ *   initialized workdir marker: at most 1 entry
+ *   合计最坏 28 条
  *
  * 下面这条静态断言把「数一遍」变成「编译期保证」—— 以后谁往上面任何一段
  * 加变量，超出 32 会直接编译失败，而不是运行时静默丢条目（那会表现为
  * 「子进程莫名其妙缺一个环境变量」，极难定位）。
  */
 #define PX_FORCED_MAX 32
-#define PX_FORCED_ITEMS_MAX 27
+#define PX_FORCED_ITEMS_MAX 28
 typedef char px_forced_cap_check[(PX_FORCED_MAX >= PX_FORCED_ITEMS_MAX) ? 1 : -1];
 
 static int px_forced_push(px_env_kv *tab, int cap, int n, px_env_kv kv)
@@ -3942,6 +3944,16 @@ int px_runtime_build_env(char *const envp[], px_envout *out)
     nf = px_build_forced(&g_rt_cfg, forced, PX_FORCED_MAX, g_exec_guest_exe, g_exec_orig_comm);
     if (nf <= 0) {
         return -1;
+    }
+
+    /* Shells may rebuild the child environment from the original startup
+     * vector and omit variables added by a preload constructor. Carry the
+     * initialized bit explicitly, but only for the guest exec environment. */
+    if (bxroot_workdir_initialized != NULL && bxroot_workdir_initialized()) {
+        nf = px_forced_push(forced, PX_FORCED_MAX, nf,
+                           (px_env_kv){"BXROOT_WORKDIR_DONE", "1", PX_ENV_SET});
+        if (nf < 0)
+            return -1;
     }
 
     /* ★ 现在才取 src：上一步可能 setenv → environ realloc（见函数头部）。

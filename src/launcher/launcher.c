@@ -2068,6 +2068,9 @@ int main(int argc, char **argv) {
         setenv("BXROOT_TMP_DIR", "/tmp", 1);
     setenv("BXROOT_GUEST_EXE", cfg.guest_exe, 1);
     setenv("BXROOT_WORKDIR", cfg.workdir, 1);
+    /* An explicit launcher invocation starts a fresh guest, even when the
+     * caller was already inside another guest. Apply this invocation's -w. */
+    unsetenv("BXROOT_WORKDIR_DONE");
 
     /*
      * ★ $PWD 必须与 guest 视角的 workdir 一致（上游 #64，v4.0.1 解法）★
