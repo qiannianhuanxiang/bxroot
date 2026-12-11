@@ -186,16 +186,16 @@ static void test_mapping(void)
     expect_guest(&s,"nested/output/file","/physicalalias/file");
     expect_guest(&s,"host-directory-alias/file","/physicalalias/file");
     bx_session_dispose(&s);
-    /* Sixteen explicit binds leave implicit shm mapping available independently. */
+    /* A full bind table leaves implicit shm mapping available independently. */
     basic(&s);
-    for(size_t bi=0;bi<BX_SESSION_MAX_BINDS;bi++){
+    for(size_t bi=0;bi<MAX_BINDS;bi++){
         char source[BX_SESSION_PATH],target[64];path(source,sizeof(source),"nested");
         snprintf(target,sizeof(target),"/many%zu",bi);
         CHECK(bx_session_add_bind(&s,source,target,(unsigned)(bi%2))==0,"full bind vector %zu",bi);
     }
     path(host,sizeof(host),"shm");CHECK(bx_session_set(&s,"_SHM_HOST",host)==0,"implicit shm backing field");
     CHECK(bx_session_set(&s,"_SHM_GUEST","/dev/shm")==0,"implicit shm guest field");
-    CHECK(s.nb==BX_SESSION_MAX_BINDS,"implicit shm does not consume bind slot");
+    CHECK(s.nb==MAX_BINDS,"implicit shm does not consume bind slot");
     expect_host(&s,"/dev/shm/output",NULL,"shm/output");
     expect_guest(&s,"shm/output","/dev/shm/output");
     bx_session_dispose(&s);
@@ -232,7 +232,7 @@ static void test_api(void)
     for(i=5;i<22;i++){snprintf(key,sizeof(key),"KEY%zu",i);CHECK(bx_session_set(&s,key,big)==0,"large key %zu replaced",i);}
     errno=0;CHECK(bx_session_create_fd(&s)<0 && errno==E2BIG,"total encoding budget enforced");
     free(big);
-    for(i=s.nb;i<BX_SESSION_MAX_BINDS;i++){snprintf(key,sizeof(key),"/bind%zu",i);CHECK(bx_session_add_bind(&s,"/host",key,0)==0,"bind %zu set",i);}
+    for(i=s.nb;i<MAX_BINDS;i++){snprintf(key,sizeof(key),"/bind%zu",i);CHECK(bx_session_add_bind(&s,"/host",key,0)==0,"bind %zu set",i);}
     errno=0;CHECK(bx_session_add_bind(&s,"/host","/overflow",0)<0 && errno==E2BIG,"bind count bound checked");
     bx_session_dispose(&s);CHECK(!s.nkv && !s.nb,"dispose clears counts");
     CHECK(bx_session_fd_number("3")==3,"fd decimal accepted");
@@ -240,6 +240,47 @@ static void test_api(void)
     CHECK(bx_session_fd_number("2147483647")==2147483647,"fd maximum representable accepted");
     const char *bad[]={NULL,"","-1","2","0","3x"," 3","+3","2147483648","999999999999999999999999"};
     for(i=0;i<sizeof(bad)/sizeof(bad[0]);i++){errno=0;CHECK(bx_session_fd_number(bad[i])<0 && errno==EINVAL,"invalid fd %s rejected",bad[i]?bad[i]:"NULL");}
+}
+static void test_create_fd_bounds(void)
+{
+    bx_session s,t; char key[32],host[48],guest[48]; size_t i,valid_nkv,valid_nb; int fd;
+    bx_session_init(&s);
+    CHECK(bx_session_set(&s,"BXROOT_ROOTFS","/")==0,"max-count rootfs set");
+    for(i=1;i<BX_SESSION_MAX_KV;i++) {
+        snprintf(key,sizeof(key),"K%zu",i);
+        CHECK(bx_session_set(&s,key,"v")==0,"max-count key %zu set",i);
+    }
+    for(i=0;i<MAX_BINDS;i++) {
+        snprintf(host,sizeof(host),"/host/%zu",i);
+        snprintf(guest,sizeof(guest),"/guest/%zu",i);
+        CHECK(bx_session_add_bind(&s,host,guest,(unsigned)(i&1))==0,
+              "max-count bind %zu set",i);
+    }
+    CHECK(s.nkv==BX_SESSION_MAX_KV && s.nb==MAX_BINDS,
+          "maximum session counts constructed");
+    fd=bx_session_create_fd(&s);
+    CHECK(fd>=3,"maximum-count session creates fd");
+    if(fd>=3) {
+        bx_session_init(&t);
+        CHECK(bx_session_read(fd,&t)==0,"maximum-count session round trips");
+        CHECK(t.nkv==BX_SESSION_MAX_KV && t.nb==MAX_BINDS,
+              "maximum-count wire header preserved");
+        bx_session_dispose(&t); close(fd);
+    }
+
+    /* The struct is public; bad counters must be rejected before array access. */
+    valid_nkv=s.nkv; valid_nb=s.nb;
+    s.nkv=(size_t)-1; errno=0;
+    CHECK(bx_session_create_fd(&s)<0 && errno==E2BIG,"SIZE_MAX key count rejected");
+    s.nkv=BX_SESSION_MAX_KV+1; errno=0;
+    CHECK(bx_session_create_fd(&s)<0 && errno==E2BIG,"one-past key count rejected");
+    s.nkv=valid_nkv;
+    s.nb=(size_t)-1; errno=0;
+    CHECK(bx_session_create_fd(&s)<0 && errno==E2BIG,"SIZE_MAX bind count rejected");
+    s.nb=MAX_BINDS+1; errno=0;
+    CHECK(bx_session_create_fd(&s)<0 && errno==E2BIG,"one-past bind count rejected");
+    s.nb=valid_nb;
+    bx_session_dispose(&s);
 }
 static int raw_blob(const unsigned char *data,size_t n)
 {
@@ -302,7 +343,7 @@ static void test_wire_fd(void)
     memcpy(m,b,len);put32(m+12,23);bad_blob(m,len,"small total size");
     memcpy(m,b,len);put32(m+12,BX_SESSION_MAX_BYTES+1);bad_blob(m,len,"large total size");
     memcpy(m,b,len);put32(m+16,BX_SESSION_MAX_KV+1);bad_blob(m,len,"key count overflow");
-    memcpy(m,b,len);put32(m+20,BX_SESSION_MAX_BINDS+1);bad_blob(m,len,"bind count overflow");
+    memcpy(m,b,len);put32(m+20,MAX_BINDS+1);bad_blob(m,len,"bind count overflow");
     memcpy(m,b,len);put32(m+24,9);bad_blob(m,len,"unknown record kind");
     memcpy(m,b,len);put32(m+28,1);bad_blob(m,len,"key flags");
     memcpy(m,b,len);put32(m+32,0);bad_blob(m,len,"empty string length");
@@ -327,15 +368,18 @@ static void test_wire_fd(void)
 }
 int main(int argc,char **argv)
 {
-    if(argc!=2 || strlen(argv[1])>=sizeof(fixture)){fprintf(stderr,"usage: test_session FIXTURE\n");return 2;}
-    strcpy(fixture,argv[1]);
+    if(argc!=2){fprintf(stderr,"usage: test_session FIXTURE\n");return 2;}
+    /* The session mapper uses kernel paths; an outer runtime may give the
+       shell a different view of the same temporary fixture directory. */
+    if(chdir(argv[1]) < 0 ||
+       bx_session_raw(SYS_getcwd,(long)fixture,sizeof(fixture),0,0,0,0) < 0){perror("fixture cwd");return 2;}
     directory("root");directory("root/usr");directory("root/usr/bin");directory("root/usr/share");directory("root/tmp");directory("root/root");directory("root/space 目录");directory("root/project");
     directory("shared");directory("shared/project");directory("shared/other");directory("shared/cache");directory("nested");directory("nested/deep");directory("nested/output");directory("shm");
     file("root/usr/bin/test");file("shared/project/file");file("nested/output/file");
     char jump[BX_SESSION_PATH];path(jump,sizeof(jump),"nested/deep");link_at("root/host-jump",jump);
     path(jump,sizeof(jump),"nested/output");link_at("host-directory-alias",jump);
     link_at("root/bin","usr/bin");link_at("root/absolute-link","/usr/bin/test");link_at("root/relative-link","usr/bin/test");link_at("root/loop-a","loop-b");link_at("root/loop-b","loop-a");
-    independent_proc_diagnostic();test_unsealed_rejected();test_mapping();test_api();test_wire_fd();
+    independent_proc_diagnostic();test_unsealed_rejected();test_mapping();test_api();test_create_fd_bounds();test_wire_fd();
     printf("RESULT: %s session checks=%u passed=%u failures=%u skipped=%u\n",failures?"FAIL":"PASS",checks,checks-failures,failures,skipped);
     return failures?1:0;
 }

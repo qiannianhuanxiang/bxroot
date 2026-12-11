@@ -361,7 +361,8 @@ echo "--- Q) translate_path 安全性质（不漏宿主 / 幂等 / .. 夹紧） 
 if ! $CC -O1 -w -D_GNU_SOURCE= -DFAKEROOT_PURE_LOGIC -DPX_PURE_LOGIC=0 \
         -I"$SRC/src/runtime" -I"$SRC/src/l2s" -I"$SRC/src/proc" -I"$SRC/src/host" \
         -o "$TMP/probe_translate_props" "$SRC/test/probe_translate_props.c" \
-        "$SRC/src/l2s/l2s.c" "$SRC/src/l2s/l2s-runtime.c" \
+        "$SRC/src/l2s/l2s.c" "$SRC/src/l2s/l2s-runtime.c" "$SRC/src/l2s/l2s-count.c" \
+        "$SRC/src/l2s/l2s-transaction.c" \
         "$SRC/src/runtime/fakeroot.c" "$SRC/src/runtime/crash.c" \
         "$SRC/src/runtime/sigsys.c" "$SRC/src/runtime/syscall_guard.c" \
         "$SRC/src/runtime/livepatch.c" "$SRC/src/runtime/static_exec.c" \

@@ -1,6 +1,6 @@
 /* 版本脚本（2026-10-25）
  *
- * 只给进程创建/exec 系列打 GLIBC_2.17 标签：
+ * 只给 exec 系列打与 AArch64 glibc ABI 匹配的标签：
  *   node 的 PLT 引用是 execvp@GLIBC_2.17，无版本导出匹配不上 → 钩子失效 →
  *   spawn 绕过路径翻译 → 直 exec app_data_file → EACCES。
  *
@@ -16,7 +16,12 @@ GLIBC_2.17 {
         execlp;
         execv;
         execve;
-        execveat;
         execvp;
         execvpe;
 };
+
+/* glibc first exported execveat in 2.34. */
+GLIBC_2.34 {
+    global:
+        execveat;
+} GLIBC_2.17;

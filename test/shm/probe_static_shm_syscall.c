@@ -94,7 +94,7 @@ static int run(void){
  if(frame_check()||fork_window_check())return 1;
  if(!sx_wants_site(194)||!sx_wants_site(197)||sx_wants_site(198))return 1;
  /* Actual static-exec reset must install early handler and retain anchor. */
- sx_reset_process_state();
+ if(sx_reset_process_state(NULL)!=0)return 1;
  struct sigaction observer={0};
  observer.sa_sigaction=observed_early_sigsys;observer.sa_flags=SA_SIGINFO;
  sigemptyset(&observer.sa_mask);

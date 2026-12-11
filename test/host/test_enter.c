@@ -164,6 +164,45 @@ static void executable_case(void)
     setkv(&s,"RETURN_SIGNAL","15");r=run(&s,root,emptyargv,0);CHECK(r.rc==-SIGTERM,"signal exit preserves SIGTERM rc=%d output=%s",r.rc,r.text);
     bx_session_dispose(&s);
 }
+static void many_binds_case(void)
+{
+    enum { bind_count = 64 };
+    bx_session s;
+    char source[BX_SESSION_PATH], guest[32], target[48], backing[BX_SESSION_PATH];
+    char expected[2 * BX_SESSION_PATH + 2048];
+    int n = snprintf(expected, sizeof(expected), "%s:/workspace:ro", shared);
+    if (n < 0 || (size_t)n >= sizeof(expected)) { fprintf(stderr, "bind fixture overflow\n"); exit(2); }
+    size_t used = (size_t)n;
+
+    base(&s);
+    makepath(source, sizeof(source), "shared/project");
+    makepath(backing, sizeof(backing), "shared/project/probe");
+    for (int i = 2; i <= bind_count; i++) {
+        unsigned ro = (i % 2 == 0);
+        snprintf(guest, sizeof(guest), "/bind-%02d", i);
+        /* Only the last mapping needs an on-disk counterpart. Keep the
+         * filler entries short so the capture fits even in long CI paths. */
+        const char *host = i == bind_count ? source : "/bxroot-bind-fixture";
+        if (bx_session_add_bind(&s, host, guest, ro) != 0) {
+            CHECK(0, "native entry can add bind #%d", i);
+            bx_session_dispose(&s);
+            return;
+        }
+        n = snprintf(expected + used, sizeof(expected) - used, ";%s:%s%s", host, guest, ro ? ":ro" : "");
+        if (n < 0 || (size_t)n >= sizeof(expected) - used) { fprintf(stderr, "bind fixture overflow\n"); exit(2); }
+        used += (size_t)n;
+    }
+
+    snprintf(target, sizeof(target), "%s/probe", guest);
+    char *cmd[] = {helper, "--cwd", "/", "--", target, NULL};
+    struct result r = run(&s, root, cmd, 0);
+    CHECK(r.rc == 17, "native entry executes through bind #%d rc=%d output=%s", bind_count, r.rc, r.text);
+    hasfield(&r, "ARG", "6", backing);
+    hasfield(&r, "ENV", "BXROOT_GUEST_EXE", target);
+    hasfield(&r, "ENV", "BXROOT_BINDS", expected);
+    hasfield(&r, "SESSION", "live", "1");
+    bx_session_dispose(&s);
+}
 static void library_path_case(void)
 {
     bx_session s;base(&s);
@@ -247,7 +286,7 @@ int main(int argc,char **argv)
     elf_bytes(elf,183,"/lib/ld-linux-aarch64.so.1");memset(elf+32,255,8);blob_at("root/usr/bin/phdr-overflow",elf,sizeof(elf),0700);
     char binlink[BX_SESSION_PATH];makepath(binlink,sizeof(binlink),"root/bin");
     if(symlink("usr/bin",binlink)<0){perror("bin link");return 2;}
-    executable_case();library_path_case();script_case();failures_case();conversion_case();
+    executable_case();many_binds_case();library_path_case();script_case();failures_case();conversion_case();
     printf("RESULT: %s bx-enter checks=%u failures=%u\n",failures?"FAIL":"PASS",checks,failures);return failures?1:0;
 }
 #endif

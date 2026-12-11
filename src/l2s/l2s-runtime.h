@@ -51,8 +51,9 @@
 /* ------------------------------------------------------------------ */
 
 /*
- * 每个函数的返回值语义与 libc 一致（0 / -1，失败时置 errno），
- * 由注入方负责。本层只做 errno -> -errno 的搬运。
+ * 文件系统操作（lstat 到 access）遵循 libc 约定：失败返回 -1 并设置 errno。
+ * `.cnt` 回调（read_small / write_small / update_small）直接返回负 errno，
+ * 不依赖 errno 的值。
  */
 typedef struct {
     int     (*lstat)(const char *path, struct stat *st);
@@ -60,8 +61,7 @@ typedef struct {
     int     (*rename)(const char *oldpath, const char *newpath);
     int     (*unlink)(const char *path);
     ssize_t (*readlink)(const char *path, char *buf, size_t bufsiz);
-    /* 参考实现 用 access(F_OK) 探测候选中间层是否已被占用，它**跟随**符号链接，
-     * 所以悬空的中间层算「空闲」。注入方必须复现这一点。 */
+    /* 保留兼容旧注入方。代号分配改用 lstat，不把悬空中间层当成空闲。 */
     int     (*access)(const char *path, int mode);
 
     /* `.cnt` 引用计数旁路的小文件读写。
@@ -86,12 +86,11 @@ typedef struct {
      * 只有把"读-改-写"整体交给注入方，锁才可能跨越这两步 —— 因为只有
      * 注入方知道怎么打开那个文件、怎么在它上面加锁。
      *
-     * 【语义】对 <path> 中的十进制计数应用 delta：
-     *   成功返回 0，并把**新值**写进 *out_value；
-     *   文件不存在时按 0 起算（等价于旧路径"读到 ENOENT 就失败"的调用
-     *   点自行决定，见 l2s-runtime.c 的 cnt_add）；
-     *   结果超出 [0, L2S_NLINK_MAX] 返回 -ERANGE / -EMLINK；
-     *   其它失败返回负 errno。
+     * 【语义】对已经初始化的十进制计数应用 delta（+1 或 -1）：
+     *   当前值须在 [1, L2S_NLINK_MAX]（1..9999）；不存在、未初始化或损坏
+     *   时返回负 errno，不创建文件也不按 0 起算；
+     *   加一不能超过 L2S_NLINK_MAX（返回 -EMLINK），减一可以使 1 变为 0；
+     *   更新成功提交才返回 0，并把新值写进 *out_value；失败返回负 errno。
      *
      * 【为 NULL 时】runtime 回退到"进程内锁 + read_small + write_small"，
      * 即修复前的行为 —— 单测与旧注入方不需要改动就能编译运行。
@@ -108,6 +107,8 @@ typedef struct {
  * 非 NULL 时集中生成在该目录（DSHA 生产用 PROOT_L2S_DIR）。
  *
  * 返回 0；cfg 为 NULL 时用默认配置。可重复调用（用于测试之间复位）。
+ * 除 access 和 update_small 外的回调必须提供；否则返回 -EINVAL，
+ * 不改变当前已绑定的状态。操作表在使用期间必须保持有效。
  */
 int l2s_rt_init(const l2s_rt_ops *ops, const l2s_config *cfg);
 
@@ -130,16 +131,20 @@ void l2s_rt_shutdown(void);
 /*
  * link(oldpath, newpath) 的语义核心。
  *
- * 首次链接：把 oldpath 的**内容**搬到 final，建中间层 -> final 的符号链接，
- * 再把 oldpath 本身变成指向中间层的符号链接；最后把 newpath 建成指向
- * 同一个中间层的符号链接。于是两个客户路径都指向同一份数据。
+ * 首次链接：独占认领中间层、初始化 `.cnt`，再把 oldpath 的内容搬到 final，
+ * 最后把 oldpath 和 newpath 建成指向同一个中间层的符号链接。
  *
- * 后续链接（oldpath 已经是一个伪造链接）：把 final 尾部的链接数加一，
- * 重命名 final，重新指向中间层，再为 newpath 建一条符号链接。
+ * 后续链接先递增 `.cnt` 再发布 newpath，不改动中间层或 final。发布失败
+ * 只尝试撤回这次预留的计数，不拆已经可见的链。
  */
 int l2s_rt_link(const char *oldpath, const char *newpath);
 
-/* unlink(path) 的语义核心：递减链接数；归零时删掉中间层与数据文件。 */
+/*
+ * unlink(path) 的语义核心：先删除客户路径，删除失败则原样返回该错误，
+ * 不碰引用计数或内部文件。一旦客户名字删除成功就返回 0，即使随后记账或
+ * 清理失败。只有确认计数减到 0 才尝试回收中间层、数据文件及 `.cnt`；
+ * 不确定时保留仍可能被引用的内部文件。非 l2s 路径保持透传。
+ */
 int l2s_rt_unlink(const char *path);
 
 /* rename(oldpath, newpath)：搬运客户路径的同时搬运中间层与数据文件，

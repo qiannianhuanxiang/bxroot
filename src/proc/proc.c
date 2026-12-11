@@ -28,6 +28,7 @@
 #pragma weak bx_host_world_exec_mapped
 #pragma weak bx_host_world_init_path
 #pragma weak bx_host_world_guest_path
+extern int bxroot_workdir_initialized(void) __attribute__((weak, visibility("hidden")));
 __attribute__((noinline))
 static int px_host_has_entry(void (*fn)(void))
 {
@@ -207,6 +208,49 @@ static uint64_t px_hash_pid(pid_t pid, unsigned kind)
  */
 static pthread_mutex_t g_ledger_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+/* A SIGCHLD handler on this thread can reach the same mutex via the wait
+ * hook's reap bookkeeping, even if the interrupted ledger operation only
+ * reads. Defer that delivery before acquiring the lock and until after its
+ * release. This does not make the wait hooks generally async-signal-safe.
+ * Use the ordinary mask policy; never replace the caller's whole mask.
+ * If we cannot block SIGCHLD, keep the old locked ledger behavior (and its
+ * reentry risk) rather than skip or misreport bookkeeping. If unblocking is
+ * rejected, SIGCHLD can remain blocked; do not bypass the mask policy. */
+static int px_ledger_lock(void)
+{
+    int unblock_chld = 0;
+#if !PX_PURE_LOGIC
+    sigset_t chld, previous;
+    int saved_errno = errno;
+
+    if (sigemptyset(&chld) == 0 && sigaddset(&chld, SIGCHLD) == 0 &&
+        pthread_sigmask(SIG_BLOCK, &chld, &previous) == 0) {
+        unblock_chld = sigismember(&previous, SIGCHLD) == 0;
+    }
+    errno = saved_errno;
+#endif
+    pthread_mutex_lock(&g_ledger_mutex);
+    return unblock_chld;
+}
+
+static void px_ledger_unlock(int unblock_chld)
+{
+    pthread_mutex_unlock(&g_ledger_mutex);
+#if !PX_PURE_LOGIC
+    if (unblock_chld) {
+        sigset_t chld;
+        int saved_errno = errno;
+
+        if (sigemptyset(&chld) == 0 && sigaddset(&chld, SIGCHLD) == 0) {
+            (void)pthread_sigmask(SIG_UNBLOCK, &chld, NULL);
+        }
+        errno = saved_errno;
+    }
+#else
+    (void)unblock_chld;
+#endif
+}
+
 static size_t px_probe(const px_ledger *l, pid_t pid, unsigned kind, int *found)
 {
     uint64_t h = px_hash_pid(pid, kind);
@@ -289,11 +333,12 @@ void px_ledger_destroy(px_ledger *l)
 void px_ledger_clear(px_ledger *l)
 {
     size_t i;
+    int unblock_chld;
 
     if (l == NULL) {
         return;
     }
-    pthread_mutex_lock(&g_ledger_mutex);
+    unblock_chld = px_ledger_lock();
     if (l->slots != NULL) {
         for (i = 0; i < l->cap; i++) {
             l->slots[i].state = PX_SLOT_EMPTY;
@@ -304,7 +349,7 @@ void px_ledger_clear(px_ledger *l)
         l->tombs = 0;
         l->clock = 0;
     }
-    pthread_mutex_unlock(&g_ledger_mutex);
+    px_ledger_unlock(unblock_chld);
 }
 
 size_t px_ledger_count(const px_ledger *l)
@@ -323,18 +368,19 @@ static size_t px_count_life(const px_ledger *l, px_life want)
 {
     size_t i;
     size_t n = 0;
+    int unblock_chld;
 
     if (l == NULL) {
         return 0;
     }
-    pthread_mutex_lock(&g_ledger_mutex);
+    unblock_chld = px_ledger_lock();
     for (i = 0; i < l->cap; i++) {
         if (l->slots[i].state == PX_SLOT_LIVE &&
             l->slots[i].info.life == want) {
             n++;
         }
     }
-    pthread_mutex_unlock(&g_ledger_mutex);
+    px_ledger_unlock(unblock_chld);
     return n;
 }
 
@@ -382,14 +428,11 @@ static int px_evictable(const px_slot *s)
     return s->state == PX_SLOT_LIVE && s->info.life == PX_REAPED;
 }
 
-size_t px_ledger_evict(px_ledger *l, size_t n)
+/* Requires g_ledger_mutex: insertion may evict after a failed grow. */
+static size_t px_ledger_evict_locked(px_ledger *l, size_t n)
 {
     size_t done = 0;
 
-    if (l == NULL || n == 0) {
-        return 0;
-    }
-    pthread_mutex_lock(&g_ledger_mutex);
     while (done < n) {
         size_t i;
         size_t best = (size_t)-1;
@@ -412,7 +455,20 @@ size_t px_ledger_evict(px_ledger *l, size_t n)
         l->tombs++;
         done++;
     }
-    pthread_mutex_unlock(&g_ledger_mutex);
+    return done;
+}
+
+size_t px_ledger_evict(px_ledger *l, size_t n)
+{
+    size_t done;
+    int unblock_chld;
+
+    if (l == NULL || n == 0) {
+        return 0;
+    }
+    unblock_chld = px_ledger_lock();
+    done = px_ledger_evict_locked(l, n);
+    px_ledger_unlock(unblock_chld);
     return done;
 }
 
@@ -425,6 +481,7 @@ size_t px_ledger_foreach(const px_ledger *l,
 
     px_procinfo *snap;
     size_t nsnap = 0;
+    int unblock_chld;
 
     if (l == NULL) {
         return 0;
@@ -454,14 +511,14 @@ size_t px_ledger_foreach(const px_ledger *l,
         return seen;
     }
 
-    pthread_mutex_lock(&g_ledger_mutex);
+    unblock_chld = px_ledger_lock();
     for (i = 0; i < l->cap; i++) {
         if (l->slots[i].state != PX_SLOT_LIVE) {
             continue;
         }
         snap[nsnap++] = l->slots[i].info;
     }
-    pthread_mutex_unlock(&g_ledger_mutex);
+    px_ledger_unlock(unblock_chld);
 
     for (i = 0; i < nsnap; i++) {
         seen++;
@@ -580,7 +637,7 @@ static int px_ledger_overloaded(const px_ledger *l)
     return (used * 100UL) >= (cap * (unsigned long)PX_LEDGER_LOAD_PERCENT);
 }
 
-/* 内部：插入或刷新。 */
+/* 内部：调用者持有 g_ledger_mutex 时插入或刷新。 */
 static int px_ledger_put(px_ledger *l, pid_t pid, pid_t ppid,
                          px_entry_kind kind, uint32_t tag)
 {
@@ -610,7 +667,7 @@ static int px_ledger_put(px_ledger *l, pid_t pid, pid_t ppid,
             int rc = px_ledger_grow(l);
             if (rc != PX_OK) {
                 if (l->eviction) {
-                    (void)px_ledger_evict(l, (size_t)PX_LEDGER_EVICT_BATCH);
+                    (void)px_ledger_evict_locked(l, (size_t)PX_LEDGER_EVICT_BATCH);
                 } else {
                     return rc;
                 }
@@ -622,7 +679,7 @@ static int px_ledger_put(px_ledger *l, pid_t pid, pid_t ppid,
     if (idx == (size_t)-1) {
         /* 表满且一个墓碑都没有。走到这里说明 count+tombs == cap 且全是 LIVE。 */
         if (l->eviction) {
-            (void)px_ledger_evict(l, (size_t)PX_LEDGER_EVICT_BATCH);
+            (void)px_ledger_evict_locked(l, (size_t)PX_LEDGER_EVICT_BATCH);
             idx = px_probe(l, pid, (unsigned)kind, &found);
         }
         if (idx == (size_t)-1) {
@@ -683,18 +740,20 @@ static int px_ledger_put(px_ledger *l, pid_t pid, pid_t ppid,
 int px_ledger_add(px_ledger *l, pid_t pid, pid_t ppid, uint32_t tag)
 {
     int rc;
-    pthread_mutex_lock(&g_ledger_mutex);
+    int unblock_chld = px_ledger_lock();
+
     rc = px_ledger_put(l, pid, ppid, PX_ENTRY_PID, tag);
-    pthread_mutex_unlock(&g_ledger_mutex);
+    px_ledger_unlock(unblock_chld);
     return rc;
 }
 
 int px_ledger_add_pgid(px_ledger *l, pid_t pgid, uint32_t tag)
 {
     int rc;
-    pthread_mutex_lock(&g_ledger_mutex);
+    int unblock_chld = px_ledger_lock();
+
     rc = px_ledger_put(l, pgid, 0, PX_ENTRY_PGID, tag);
-    pthread_mutex_unlock(&g_ledger_mutex);
+    px_ledger_unlock(unblock_chld);
     return rc;
 }
 
@@ -704,14 +763,15 @@ int px_ledger_get(const px_ledger *l, pid_t pid, px_entry_kind kind,
     int found = 0;
     size_t idx;
     int rc = PX_ENOENT;
+    int unblock_chld;
 
     if (l == NULL) {
         return PX_ENOENT;
     }
     /* 加锁：并发 add 可能在 compact/grow 里 free() 掉 slots 数组 */
-    pthread_mutex_lock(&g_ledger_mutex);
+    unblock_chld = px_ledger_lock();
     if (l->disabled || pid <= 0) {
-        pthread_mutex_unlock(&g_ledger_mutex);
+        px_ledger_unlock(unblock_chld);
         return PX_ENOENT;
     }
     idx = px_probe(l, pid, (unsigned)kind, &found);
@@ -721,7 +781,7 @@ int px_ledger_get(const px_ledger *l, pid_t pid, px_entry_kind kind,
         }
         rc = PX_OK;
     }
-    pthread_mutex_unlock(&g_ledger_mutex);
+    px_ledger_unlock(unblock_chld);
     return rc;
 }
 
@@ -751,6 +811,7 @@ static int px_mark_reaped(px_ledger *l, pid_t pid, px_entry_kind kind)
 int px_ledger_reap(px_ledger *l, pid_t pid)
 {
     int hit;
+    int unblock_chld;
 
     if (l == NULL || l->disabled) {
         return PX_ENOENT;
@@ -788,10 +849,10 @@ int px_ledger_reap(px_ledger *l, pid_t pid)
      * 返回值兼容原语义：任一维度命中即 PX_OK；两个都不存在才是
      * PX_ENOENT —— 测试 A7/A8 钉住这一点。
      */
-    pthread_mutex_lock(&g_ledger_mutex);
+    unblock_chld = px_ledger_lock();
     hit = px_mark_reaped(l, pid, PX_ENTRY_PID);
     hit |= px_mark_reaped(l, pid, PX_ENTRY_PGID);
-    pthread_mutex_unlock(&g_ledger_mutex);
+    px_ledger_unlock(unblock_chld);
     return hit ? PX_OK : PX_ENOENT;
 }
 
@@ -799,20 +860,21 @@ int px_ledger_remove(px_ledger *l, pid_t pid, px_entry_kind kind)
 {
     int found = 0;
     size_t idx;
+    int unblock_chld;
 
     if (l == NULL || l->disabled) {
         return PX_ENOENT;
     }
-    pthread_mutex_lock(&g_ledger_mutex);
+    unblock_chld = px_ledger_lock();
     idx = px_probe(l, pid, (unsigned)kind, &found);
     if (!found || idx == (size_t)-1) {
-        pthread_mutex_unlock(&g_ledger_mutex);
+        px_ledger_unlock(unblock_chld);
         return PX_ENOENT;
     }
     px_slot_release(&l->slots[idx]);
     l->count--;
     l->tombs++;
-    pthread_mutex_unlock(&g_ledger_mutex);
+    px_ledger_unlock(unblock_chld);
     return PX_OK;
 }
 
@@ -3798,14 +3860,15 @@ static int px_build_forced(const px_rtconfig *cfg, px_env_kv *kv, size_t cap,
  *   px_build_forced  最多 8 条（含 BXROOT_ULX_PATH / BXROOT_ULX_LDSO）
  *   AUTO_HOST 分支   2 条（PATH + BXROOT_AUTO_HOST）+ 13 个透传名 = 15
  *   native session   最多 4 条（BXROOT_SESSION_FD/ENTER/REENTRY/GUEST_PATH）
- *   合计最坏 27 条
+ *   initialized workdir marker: at most 1 entry
+ *   合计最坏 28 条
  *
  * 下面这条静态断言把「数一遍」变成「编译期保证」—— 以后谁往上面任何一段
  * 加变量，超出 32 会直接编译失败，而不是运行时静默丢条目（那会表现为
  * 「子进程莫名其妙缺一个环境变量」，极难定位）。
  */
 #define PX_FORCED_MAX 32
-#define PX_FORCED_ITEMS_MAX 27
+#define PX_FORCED_ITEMS_MAX 28
 typedef char px_forced_cap_check[(PX_FORCED_MAX >= PX_FORCED_ITEMS_MAX) ? 1 : -1];
 
 static int px_forced_push(px_env_kv *tab, int cap, int n, px_env_kv kv)
@@ -3881,6 +3944,16 @@ int px_runtime_build_env(char *const envp[], px_envout *out)
     nf = px_build_forced(&g_rt_cfg, forced, PX_FORCED_MAX, g_exec_guest_exe, g_exec_orig_comm);
     if (nf <= 0) {
         return -1;
+    }
+
+    /* Shells may rebuild the child environment from the original startup
+     * vector and omit variables added by a preload constructor. Carry the
+     * initialized bit explicitly, but only for the guest exec environment. */
+    if (bxroot_workdir_initialized != NULL && bxroot_workdir_initialized()) {
+        nf = px_forced_push(forced, PX_FORCED_MAX, nf,
+                           (px_env_kv){"BXROOT_WORKDIR_DONE", "1", PX_ENV_SET});
+        if (nf < 0)
+            return -1;
     }
 
     /* ★ 现在才取 src：上一步可能 setenv → environ realloc（见函数头部）。
@@ -8409,34 +8482,17 @@ static int px_do_kill(pid_t pid, int sig, int (*real_fn)(pid_t, int))
     switch (v) {
     case PROC_KILL_DENY:
         g_rt_stats.kill_deny++;
-        PX_LOG("proc: kill(%d, %d) 被拒绝（容器外进程）", (int)pid, sig);
         /*
-         * sig == 0 必须返回 ESRCH，不能返回 EPERM（2026-10-30 真机 PTC 挂起）
-         *
-         * kill(pid, 0) 不是发信号，而是 POSIX 定义的存在性探测：
-         *   成功  -> 目标存在且有权限
-         *   EPERM -> 目标存在，但无权限发信号
-         *   ESRCH -> 目标不存在
-         *
-         * 本分支的语义是「该 PID 不在账本里」，对容器而言它不可见，
-         * 等价于不存在。返回 EPERM 等于告诉调用方「它还活着，只是你
-         * 管不了它」，与事实相反。
-         *
-         * 真实后果：DSH 的 dsh-subprocess-local 用
-         *     try { kill(-pid, 0); return true; }
-         *     catch (e) { if (e.code === "ESRCH") return false;
-         *                 if (e.code === "EPERM") return true; }
-         * 判断子进程存活，外层是 while (alive()) await sleepTick();
-         * bxroot 下子进程早已退出，这里却恒为 EPERM，alive() 恒真，
-         * 死循环导致 waitForExit() 永不返回，PTC run_code 永久挂起
-         * （worker 实际已算出结果并正常退出，SIGTERM 只是善后清理）。
-         *
-         * 这里仍然不发信号，安全性不变，只是把错误码改正。
+         * sig == 0 must report denied, untracked groups as absent rather than EPERM.
+         * The verdict is policy-level; querying the host here could observe an
+         * unrelated process group after numeric PGID reuse. Keep the synthetic
+         * ESRCH mapping and do not turn a liveness observation into authority.
          */
         if (sig == 0) {
             errno = ESRCH;
             return -1;
         }
+        PX_LOG("proc: kill(%d, %d) 被拒绝（容器外进程）", (int)pid, sig);
         errno = EPERM;
         return -1;
     case PROC_KILL_FAKE_OK:

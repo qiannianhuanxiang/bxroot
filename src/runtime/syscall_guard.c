@@ -59,6 +59,7 @@
 #endif
 
 #include "syscall_guard.h"
+#include "l2s-flags.h"
 
 /*
  * l2s 层的 statx 结果补丁。前向声明而不是 #include "l2s-runtime.h"：
@@ -2082,6 +2083,13 @@ long syscall(long number, ...)
         }   /* for (i = 0; i < 6; i++) */
     }       /* if (pmask != 0) */
 
+    /* Invalid unlinkat flags must reach the kernel before l2s mutates a name
+     * or count. Use translated argument slots, but skip the emulation. */
+    if (number == SCG_NR_unlinkat &&
+        !bxroot_unlinkat_flags_valid((unsigned int)a2))
+        return raw_syscall6(number, *args[0], *args[1], *args[2],
+                            *args[3], *args[4], *args[5]);
+
     /*
      * ================================================================
      * 裸 unlinkat(35) 的 l2s 记账 —— 与 libc 钩子 unlink/unlinkat 同一条
@@ -2146,7 +2154,7 @@ long syscall(long number, ...)
      * 可能正是别的进程留下的伪造链接 —— 与 O_NOFOLLOW / statx 补丁同款。
      */
     if (number == SCG_NR_unlinkat && a1 != 0 &&
-        (a2 & SCG_AT_REMOVEDIR) == 0 && l2s_rt_unlink != NULL &&
+        bxroot_unlinkat_l2s_supported((unsigned int)a2) && l2s_rt_unlink != NULL &&
         sg_unlinkat_host &&
         /* 真 dirfd + 相对名：本层无法还原目录，交给内核（与修前一致） */
         ((int)a0 == SG_AT_FDCWD ||
@@ -2159,8 +2167,10 @@ long syscall(long number, ...)
         int urc;
 
         if (bxroot_l2s_lazy_enable != NULL &&
-            (l2s_rt_enabled == NULL || !l2s_rt_enabled()))
-            (void)bxroot_l2s_lazy_enable(up);
+            (l2s_rt_enabled == NULL || !l2s_rt_enabled())) {
+            int lazy_rc = bxroot_l2s_lazy_enable(up);
+            if (lazy_rc < 0) { errno = -lazy_rc; return -1; }
+        }
         urc = l2s_rt_unlink(up);
         if (urc == 0)
             return 0;
@@ -2171,12 +2181,39 @@ long syscall(long number, ...)
         /* PASSTHRU：普通文件，照常发 svc */
     }
 
+    if (number == SCG_NR_renameat2 &&
+        !bxroot_renameat2_flags_valid((unsigned int)a4))
+        return raw_syscall6(number, *args[0], *args[1], *args[2],
+                            *args[3], *args[4], *args[5]);
+    /* Probe both usable operands after the existing path translation.
+     * A relative name under an unresolved real dirfd is not cwd-relative. */
+    if ((number == SCG_NR_renameat || number == SCG_NR_renameat2) &&
+        bxroot_l2s_lazy_enable != NULL && l2s_rt_enabled != NULL && !l2s_rt_enabled()) {
+        const char *source = (const char *)(uintptr_t)a1;
+        const char *destination = (const char *)(uintptr_t)a3;
+        int lazy_rc = 0;
+        if (source != NULL && ((int)a0 == SG_AT_FDCWD || source[0] == '/'))
+            lazy_rc = bxroot_l2s_lazy_enable(source);
+        if (lazy_rc >= 0 && destination != NULL &&
+            ((int)a2 == SG_AT_FDCWD || destination[0] == '/'))
+            lazy_rc = bxroot_l2s_lazy_enable(destination);
+        if (lazy_rc < 0) { errno = -lazy_rc; return -1; }
+    }
+    /* WHITEOUT changes the source entry into a marker; no matching refcount
+     * transition exists yet. Refuse only while l2s is active. */
+    if (number == SCG_NR_renameat2 &&
+        bxroot_renameat2_l2s_whiteout_unsupported((unsigned int)a4)) {
+        if (l2s_rt_enabled != NULL && l2s_rt_enabled()) {
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+    }
+
     /*
      * 裸 renameat(38) / renameat2(276) **覆盖**伪造链接：与 libc 的
      * rename/renameat/renameat2 钩子同一条记账（prepare 在 svc 前，
-     * commit 在 svc 成功后）。renameat2 带 RENAME_NOREPLACE(1) /
-     * RENAME_EXCHANGE(2) 时不会覆盖任何东西，跳过。真 dirfd + 相对名
-     * 本层还原不了目录，保持修前行为（不记账）。
+     * commit 在 svc 成功后）。只有 plain flags=0 语义支持覆盖记账；
+     * 其它有效 flags 交给内核，不允许伪造 PREPARE_NOOP 成功。
      */
     {
         char rmid[SG_SLOT_SIZE], rfin[SG_SLOT_SIZE];
@@ -2187,15 +2224,13 @@ long syscall(long number, ...)
             a1 != 0 && a3 != 0 &&
             l2s_rt_rename_replace_prepare != NULL &&
             l2s_rt_rename_replace_commit != NULL &&
-            (number == SCG_NR_renameat || (a4 & 3u) == 0) &&
+            (number == SCG_NR_renameat ||
+             bxroot_renameat2_l2s_replace_supported((unsigned int)a4)) &&
             ((int)a0 == SG_AT_FDCWD || ((const char *)(uintptr_t)a1)[0] == '/') &&
             ((int)a2 == SG_AT_FDCWD || ((const char *)(uintptr_t)a3)[0] == '/')) {
             const char *ro = (const char *)(uintptr_t)a1;
             const char *rn = (const char *)(uintptr_t)a3;
 
-            if (bxroot_l2s_lazy_enable != NULL &&
-                (l2s_rt_enabled == NULL || !l2s_rt_enabled()))
-                (void)bxroot_l2s_lazy_enable(rn);
             rpre = l2s_rt_rename_replace_prepare(ro, rn, rmid, sizeof(rmid),
                                                  rfin, sizeof(rfin));
             if (rpre == 2)

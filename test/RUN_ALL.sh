@@ -44,7 +44,8 @@
 #
 # 退出码
 # ------
-#   0 = 全部通过     1 = 有失败
+#   0 = 无 FAIL/BLOCKED/TIMEOUT（可能含 SKIP/ENV，汇总会标明范围不完整）
+#   1 = 有失败、隔离阻止或超时
 # =====================================================================
 
 set -u
@@ -56,11 +57,14 @@ cd "$ROOT" || { echo "❌ 无法进入仓库根目录"; exit 1; }
 QUICK=0
 DO_E2E=0
 RUNNER_SELFTEST=0
+RUNNER_SELFTEST_SUMMARY=""
 for a in "$@"; do
     case "$a" in
     --quick) QUICK=1 ;;
     --e2e)   DO_E2E=1 ;;
     --runner-selftest) RUNNER_SELFTEST=1 ;;
+    --runner-selftest-summary-scope) RUNNER_SELFTEST=1; RUNNER_SELFTEST_SUMMARY=scope ;;
+    --runner-selftest-summary-failures) RUNNER_SELFTEST=1; RUNNER_SELFTEST_SUMMARY=failures ;;
     esac
 done
 
@@ -172,6 +176,53 @@ note() {
     printf '%s|%s|%s\n' "$1" "$2" "$3" >&9 || exit 1
 }
 
+# Record a skip outside run_step (for example a missing artifact or a disabled
+# optional scenario) and keep the live counter in sync with the result ledger.
+record_skip() {
+    note SKIP "$1" "$2"
+    SKIP=$((SKIP + 1))
+}
+
+finish_summary() {
+    echo
+    echo "======================================================"
+    echo " 回归汇总"
+    echo "======================================================"
+    while IFS='|' read -r st nm sm; do
+        case "$st" in
+        PASS) printf '  ✅ %-24s %s\n' "$nm" "$sm" ;;
+        FAIL) printf '  ❌ %-24s %s\n' "$nm" "$sm" ;;
+        SKIP) printf '  ⏭️  %-24s %s\n' "$nm" "$sm" ;;
+        BLOCKED) printf '  BLOCKED %-24s %s\n' "$nm" "$sm" ;;
+        ERROR) printf '  ERROR %-24s %s\n' "$nm" "$sm" ;;
+        KNOWN) printf '  ⚠️  %-24s %s\n' "$nm" "$sm" ;;
+        ENV) printf '  🌐 %-24s %s\n' "$nm" "$sm" ;;
+        TIMEOUT) printf '  ⏱️  %-24s %s\n' "$nm" "$sm" ;;
+        esac
+    done < "$RESULT_FILE"
+    echo "------------------------------------------------------"
+    echo "  通过 $PASS / 失败 $FAIL$([ "$KNOWN" -gt 0 ] && echo " / 已知缺陷 $KNOWN")"
+    echo "  Evidence: $WORK_DIR (results and all logs retained)"
+    echo
+    echo "  跳过 $SKIP / 隔离阻止 $BLOCKED / 基础设施错误 $ERRORS / 环境限制 $ENVFAIL / 超时 $TIMEOUTS"
+    if [ "$TIMEOUTS" -gt 0 ]; then
+        echo "  ⚠️  其中 $TIMEOUTS 项是超时，不是失败：测试还在推进时预算用完，结果未知"
+    fi
+    if [ "$ENVFAIL" -gt 0 ]; then
+        echo "  ⚠️  其中 $ENVFAIL 项因宿主环境无法运行（未验证到 bxroot 代码，不等于通过）"
+    fi
+    if [ "$FAIL" -gt 0 ] || [ "$BLOCKED" -gt 0 ] || [ "$TIMEOUTS" -gt 0 ]; then
+        echo "  ❌ 回归未通过或未完整执行"
+        return 1
+    fi
+    if [ "$SKIP" -gt 0 ] || [ "$ENVFAIL" -gt 0 ]; then
+        echo "  ⚠️ 已执行项目通过，但有跳过或环境限制；回归范围不完整，未全部验证"
+        return 0
+    fi
+    echo "  ✅ 全部通过"
+    return 0
+}
+
 echo "======================================================"
 echo " bxroot 全量回归"
 echo " 仓库: $ROOT"
@@ -185,10 +236,19 @@ echo
 # 第一个失败就退出会掩盖后面测试的状态。
 # ---------------------------------------------------------------------
 # A fork/subshell isolates shell variables, cwd, signal handling and environment;
-# it does NOT isolate shared filesystems. Only reviewed fixture-local probes run.
-# BLOCKED is an unexecuted safety obligation, never a successful test or SKIP.
+# it does NOT isolate shared filesystems. BLOCKED is never a successful test or SKIP.
+runner_requires_isolation() {
+    case "$1" in
+    "路径参数表实测审计"|"TRAP 号官方对照审计"|"审计修复回归"|"沙箱逃逸"|"身份权限爆破"|"路径爆破边界") return 0 ;;
+    *) return 1 ;;
+    esac
+}
 runner_reviewed() {
-    [ "$RUNNER_SELFTEST" -eq 1 ] && return 0
+    if [ "$RUNNER_SELFTEST" -eq 1 ]; then
+        case "$1" in
+        "mock pass"|"mock prerequisite"|"mock false skip"|"mock actual fail"|"mock infrastructure"|"mock environment"|"mock timeout") return 0 ;;
+        esac
+    fi
     case "$1" in
     "编译告警门禁") return 0 ;;
     "l2s 运行时") return 0 ;;
@@ -196,7 +256,6 @@ runner_reviewed() {
     "fakeroot 纯逻辑") return 0 ;;
     "fakeroot 账本并发") return 0 ;;
     "系统调用参数位置") return 0 ;;
-    "路径参数表实测审计") return 0 ;;
     "rename/link 双路径") return 0 ;;
     "身份 syscall 伪装") return 0 ;;
     "crash 崩溃处理器") return 0 ;;
@@ -227,7 +286,6 @@ runner_reviewed() {
     "clone3 回退链") return 0 ;;
     "stub-loader PT_INTERP 补丁") return 0 ;;
     "AF_UNIX 地址翻译") return 0 ;;
-    "TRAP 号官方对照审计") return 0 ;;
     "非默认 rootfs") return 0 ;;
     "官方配置块 CFG_FD") return 0 ;;
     "copyout probe compile") return 0 ;;
@@ -243,7 +301,9 @@ runner_reviewed() {
     "SHM ID ABA") return 0 ;;
     "SHM fork gate") return 0 ;;
     "static SHM syscall") return 0 ;;
+    "l2s syscall flags") return 0 ;;
     "l2s mock 契约") return 0 ;;
+    "l2s 计数写回") return 0 ;;
     "SysV 共享内存") return 0 ;;
     "/proc 视角") return 0 ;;
     "wait 家族钩子") return 0 ;;
@@ -256,11 +316,8 @@ runner_reviewed() {
     "端到端 dsh") return 0 ;;
     "l2s 中间文件清理") return 0 ;;
     "ulx 早期 SIGSYS") return 0 ;;
-    "沙箱逃逸") return 0 ;;
-    "审计修复回归") return 0 ;;
     "exec 参数边界") return 0 ;;
     "fakeroot chown 读回") return 0 ;;
-    "身份权限爆破") return 0 ;;
     "livepatch 指令扫描") return 0 ;;
     "livepatch 多段 r-x 全扫描") return 0 ;;
     "guest SIGSYS 影子槽 / 自发 SIGSYS") return 0 ;;
@@ -268,7 +325,6 @@ runner_reviewed() {
     "livepatch seccomp 端到端") return 0 ;;
     "livepatch 静态主映像") return 0 ;;
     "DNS 解析") return 0 ;;
-    "路径爆破边界") return 0 ;;
     "POSIX /dev/shm") return 0 ;;
     "任意 -i uid:gid 映射") return 0 ;;
     "只读 bind") return 0 ;;
@@ -297,7 +353,7 @@ run_step() {
         printf 'SKIP %-26s prerequisite absent\n' "$name"
         return 0
     fi
-    if ! runner_reviewed "$name"; then
+    if runner_requires_isolation "$name" || ! runner_reviewed "$name"; then
         note BLOCKED "$name" "filesystem/syscall effects require disposable-root isolation review"
         BLOCKED=$((BLOCKED + 1))
         printf 'BLOCKED %-26s not executed; isolation review required\n' "$name"
@@ -382,8 +438,47 @@ INJECTOR
     return 0
 }
 
+# Summary selftests use only inert commands and call the same summary routine as
+# a normal run. They are separate modes so each terminal-status contract can be
+# asserted without entering the real test matrix.
+if [ -n "$RUNNER_SELFTEST_SUMMARY" ]; then
+    case "$RUNNER_SELFTEST_SUMMARY" in
+    scope)
+        run_step "mock pass" sh -c 'echo PASS; exit 0'
+        run_step "mock missing optional"
+        record_skip "mock direct skip" "synthetic missing prerequisite"
+        run_step "mock environment" sh -c 'echo DSHA_PROROOT_PRELOAD_ENTRY_UNAVAILABLE; exit 2'
+        ;;
+    failures)
+        run_step "mock pass" sh -c 'echo PASS; exit 0'
+        run_step "mock prerequisite" sh -c 'echo "SKIP: unavailable fixture"; exit 2'
+        run_step "mock environment" sh -c 'echo DSHA_PROROOT_PRELOAD_ENTRY_UNAVAILABLE; exit 2'
+        run_step "mock unreviewed" sh -c 'printf ran >"$1"' sh "$WORK_DIR/summary-unreviewed-ran"
+        [ ! -e "$WORK_DIR/summary-unreviewed-ran" ] || exit 1
+        run_step "mock actual fail" sh -c 'echo "FAIL: assertion"; exit 1'
+        run_step "mock timeout" "$RUNNER_PYTHON" -c 'import sys; sys.exit(124)'
+        ;;
+    *)
+        echo "ERROR: unknown summary selftest scenario"
+        exit 1
+        ;;
+    esac
+    finish_summary
+    summary_rc=$?
+    echo "RUNNER_SELFTEST_SUMMARY_RC=$summary_rc"
+    exit "$summary_rc"
+fi
+
 # Regression for the runner itself; sabotage only its owned sentinel, never /tmp.
 if [ "$RUNNER_SELFTEST" -eq 1 ]; then
+    # These are inert stand-ins, not the real audit commands. No command that
+    # should be blocked may run even in selftest mode.
+    for label in "路径参数表实测审计" "TRAP 号官方对照审计" "审计修复回归" \
+                 "沙箱逃逸" "身份权限爆破" "路径爆破边界" "l2s fork 安全" \
+                 "小栈线程崩溃" "environ/system 崩溃" "mock unreviewed"; do
+        run_step "$label" sh -c 'printf ran >"$1"' sh "$WORK_DIR/unreviewed-ran"
+    done
+    [ ! -e "$WORK_DIR/unreviewed-ran" ] || exit 1
     run_step "mock pass" sh -c 'echo PASS; exit 0'
     run_step "mock prerequisite" sh -c 'echo "SKIP: unavailable fixture"; exit 2'
     run_step "mock false skip" sh -c 'echo "compiler not found"; exit 2'
@@ -426,12 +521,10 @@ retry_gcc_run() {
 }
 
 # =====================================================================
-# 2. l2s 运行时（15 用例）
+# 2. l2s 运行时（完整套件，不接受 mock 或多进程子集的成功标记）
 # =====================================================================
 if [ -f test/test_l2s_rt.c ]; then
-    run_step "l2s 运行时" retry_gcc_run t-l2s \
-        -std=c11 -O1 -Wall -Wextra -D_GNU_SOURCE -Isrc/l2s \
-        test/test_l2s_rt.c src/l2s/l2s.c src/l2s/l2s-runtime.c
+    run_step "l2s 运行时" sh test/RUN_L2S_FULL.sh
 else
     run_step "l2s 运行时"
 fi
@@ -581,7 +674,7 @@ elif [ -f build/libbxroot-runtime.so ]; then
         echo "✅ D4 进程管理符号全部导出（复用产物核对）"
     '
 else
-    note SKIP "运行时构建" "--quick 且无产物，wait 测试将跳过"
+    record_skip "运行时构建" "--quick 且无产物，wait 测试将跳过"
     printf '⏭️  %-26s 跳过（--quick 且无产物）\n' "运行时构建"
 fi
 
@@ -787,24 +880,38 @@ else
 fi
 if [ -f test/RUN_HOST_WORLD.sh ]; then
     run_step "native world 分类与环境" sh test/RUN_HOST_WORLD.sh
+else
+    run_step "native world 分类与环境"
 fi
 if [ -f test/RUN_HOST_DISPATCH.sh ]; then
     run_step "native exec/spawn 绑定语义" sh test/RUN_HOST_DISPATCH.sh
+else
+    run_step "native exec/spawn 绑定语义"
 fi
 if [ -f test/RUN_HOST_SESSION.sh ]; then
     run_step "native 会话与双向路径" sh test/RUN_HOST_SESSION.sh
+else
+    run_step "native 会话与双向路径"
 fi
 if [ -f test/RUN_NATIVE_SESSION.sh ]; then
     run_step "native 会话后端生命周期" sh test/RUN_NATIVE_SESSION.sh
+else
+    run_step "native 会话后端生命周期"
 fi
 if [ -f test/RUN_HOST_ENTER.sh ]; then
     run_step "native host 到 guest 回入口" sh test/RUN_HOST_ENTER.sh
+else
+    run_step "native host 到 guest 回入口"
 fi
 if [ -f test/RUN_ENTER_ELF.sh ]; then
     run_step "native 回入口 ELF 契约" sh test/RUN_ENTER_ELF.sh
+else
+    run_step "native 回入口 ELF 契约"
 fi
 if [ -f test/RUN_PROC_FD.sh ]; then
     run_step "proc fd 句柄解析" sh test/RUN_PROC_FD.sh
+else
+    run_step "proc fd 句柄解析"
 fi
 
 # ---------------------------------------------------------------------
@@ -898,7 +1005,10 @@ run_step "SHM claim 协议" sh test/RUN_SHM_CLAIM.sh
 run_step "SHM ID ABA" sh test/RUN_SHM_ID_ABA.sh
 run_step "SHM fork gate" sh test/RUN_SHM_FORK_GATE.sh
 run_step "static SHM syscall" sh test/RUN_STATIC_SHM_SYSCALL.sh
+run_step "l2s syscall flags" retry_gcc_run t-l2s-flags \
+    -std=c11 -O1 -Wall -Wextra -Werror test/test_l2s_flags.c
 run_step "l2s mock 契约" sh test/RUN_L2S_MOCK.sh
+run_step "l2s 计数写回" sh test/RUN_L2S_COUNT.sh
 # SysV 共享内存模拟（sysvshm.c）：语义对照官方 + 双向互通 + 并发
 # ---------------------------------------------------------------------
 if [ -f test/RUN_SYSVSHM.sh ]; then
@@ -924,7 +1034,7 @@ fi
 if [ -f test/RUN_WAIT_TESTS.sh ] && [ -f build/libbxroot-runtime.so ]; then
     run_step "wait 家族钩子" sh test/RUN_WAIT_TESTS.sh
 elif [ -f test/RUN_WAIT_TESTS.sh ]; then
-    note SKIP "wait 家族钩子" "无 build/libbxroot-runtime.so"
+    record_skip "wait 家族钩子" "无 build/libbxroot-runtime.so"
     printf '⏭️  %-26s 跳过（缺构建产物）\n' "wait 家族钩子"
 else
     run_step "wait 家族钩子"
@@ -1042,10 +1152,13 @@ fi
 # 改用宿主视角判 rootfs 本体（与本文件其它项一致：ROOTFS 是宿主观的）。
 E2E_ROOTFS="${BXROOT_ROOTFS:-/data/data/com.dsh.client/files/linux/ubuntu}"
 if [ "$DO_E2E" = 1 ]; then
-    if [ -f test/RUN_E2E.sh ] && [ -d "$E2E_ROOTFS" ]; then
+    if [ ! -f test/RUN_E2E.sh ]; then
+        record_skip "端到端 dsh" "runner 缺失：test/RUN_E2E.sh"
+        printf '⏭️  %-26s 跳过（runner 缺失）\n' "端到端 dsh"
+    elif [ -d "$E2E_ROOTFS" ]; then
         run_step "端到端 dsh" sh test/RUN_E2E.sh --version
     else
-        note SKIP "端到端 dsh" "非真机环境（宿主视角 rootfs 不存在：$E2E_ROOTFS）"
+        record_skip "端到端 dsh" "非真机环境（宿主视角 rootfs 不存在：$E2E_ROOTFS）"
         printf '⏭️  %-26s 跳过（需真机 rootfs：%s）\n' "端到端 dsh" "$E2E_ROOTFS"
     fi
 fi
@@ -1145,9 +1258,13 @@ else
 fi
 if [ -f test/RUN_LIVEPATCH_MULTISEG.sh ]; then
     run_step "livepatch 多段 r-x 全扫描" sh test/RUN_LIVEPATCH_MULTISEG.sh
+else
+    run_step "livepatch 多段 r-x 全扫描"
 fi
 if [ -f test/RUN_SIGSYS_GUEST.sh ]; then
     run_step "guest SIGSYS 影子槽 / 自发 SIGSYS" sh test/RUN_SIGSYS_GUEST.sh
+else
+    run_step "guest SIGSYS 影子槽 / 自发 SIGSYS"
 fi
 
 # livepatch 对抗性审计（对两个真实 libc 交叉核对命中，无误伤）
@@ -1246,41 +1363,5 @@ fi
 # =====================================================================
 # 汇总
 # =====================================================================
-echo
-echo "======================================================"
-echo " 回归汇总"
-echo "======================================================"
-while IFS='|' read -r st nm sm; do
-    case "$st" in
-    PASS) printf '  ✅ %-24s %s\n' "$nm" "$sm" ;;
-    FAIL) printf '  ❌ %-24s %s\n' "$nm" "$sm" ;;
-    SKIP) printf '  ⏭️  %-24s %s\n' "$nm" "$sm" ;;
-    BLOCKED) printf '  BLOCKED %-24s %s\n' "$nm" "$sm" ;;
-    ERROR) printf '  ERROR %-24s %s\n' "$nm" "$sm" ;;
-    KNOWN) printf '  ⚠️  %-24s %s\n' "$nm" "$sm" ;;
-    ENV) printf '  🌐 %-24s %s\n' "$nm" "$sm" ;;
-    TIMEOUT) printf '  ⏱️  %-24s %s\n' "$nm" "$sm" ;;
-    esac
-done < "$RESULT_FILE"
-echo "------------------------------------------------------"
-echo "  通过 $PASS / 失败 $FAIL$([ "$KNOWN" -gt 0 ] && echo " / 已知缺陷 $KNOWN")"
-echo "  Evidence: $WORK_DIR (results and all logs retained)"
-
-echo "  跳过 $SKIP / 隔离阻止 $BLOCKED / 基础设施错误 $ERRORS / 环境限制 $ENVFAIL / 超时 $TIMEOUTS"
-if [ "$TIMEOUTS" -gt 0 ]; then
-    echo "  ⚠️  其中 $TIMEOUTS 项是超时，不是失败：测试还在推进时预算用完，结果未知"
-fi
-# ENV is not a pass: say so explicitly so the green tail is never read as
-# "everything verified". These steps never reached bxroot code.
-if [ "$ENVFAIL" -gt 0 ]; then
-    echo "  ⚠️  其中 $ENVFAIL 项因宿主环境无法运行（未验证到 bxroot 代码，不等于通过）"
-fi
-# A timeout is an unknown result, not a pass. Letting exit be 0 here would
-# turn "we ran out of time" into a green tick -- exactly the failure mode the
-# ENV classification above exists to prevent.
-if [ "$FAIL" -gt 0 ] || [ "$BLOCKED" -gt 0 ] || [ "$TIMEOUTS" -gt 0 ]; then
-    echo "  ❌ 回归未通过或未完整执行"
-    exit 1
-fi
-echo "  ✅ 全部通过"
-exit 0
+finish_summary
+exit $?

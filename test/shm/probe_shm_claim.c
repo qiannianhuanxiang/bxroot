@@ -12,9 +12,32 @@
 #include "../bx_tmpdir.h"
 static int test_anchor = -1;
 static char test_dir[PATH_MAX];
+static pid_t active_child = -1;
+static int owner_lifeline = -1;
+
+static pid_t wait_active_child(int *status)
+{
+    pid_t child = active_child;
+    pid_t waited;
+    if (child <= 0) { errno = ECHILD; return -1; }
+    do {
+        waited = waitpid(child, status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited == child || (waited < 0 && errno == ECHILD)) active_child = -1;
+    return waited;
+}
+
 static void cleanup_fixture(void) {
     char buf[2048];
     long dfd, n;
+    int status;
+    /* Close the owner's lifeline on assertion failure, then reap it before
+     * clearing the store. This path does not depend on signal permission. */
+    if (owner_lifeline >= 0) {
+        close(owner_lifeline);
+        owner_lifeline = -1;
+    }
+    if (active_child > 0) (void)wait_active_child(&status);
     if (test_anchor < 0) return;
     dfd=shm_svc6(NR_OPENAT,test_anchor,(long)".",K_O_DIRECTORY|K_O_CLOEXEC|K_O_NOFOLLOW,0,0,0);
     if(dfd>=0) {
@@ -100,28 +123,69 @@ int main(void) {
         g_shm_pagesize = old_pagesize;
     }
     {
-        long owner = shm_claim_key(0); int child, status;
+        /* The zero-size compatibility extension must back the whole mapping. */
+        long zero_id = shm_do_get(K_IPC_PRIVATE, 0, K_IPC_CREAT);
+        if (check(zero_id > 0, "zero-size compatibility create")) return 1;
+        long zfd = shm_open_seg(zero_id, 1);
+        if (check(zfd >= 0, "zero-size backing open")) return 1;
+        struct stat zero_st;
+        int stat_ok = fstat((int)zfd, &zero_st) == 0;
+        int close_ok = close((int)zfd) == 0;
+        if (check(stat_ok && close_ok && zero_st.st_size == (off_t)g_shm_pagesize,
+                  "zero-size backing is one page")) return 1;
+        if (check(shm_do_ctl(zero_id, K_IPC_RMID, 0) == 0,
+                  "zero-size compatibility RMID")) return 1;
+    }
+    {
+        long owner = shm_claim_key(0);
+        int status;
         if (owner < 0) { fprintf(stderr, "FAIL inherited lock setup\n"); return 1; }
-        child = fork();
+        pid_t child = fork();
         if (child < 0) return 1;
         if (child == 0) { shm_release_claim(owner, 0); _exit(0); }
-        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return 1;
+        active_child = child;
+        if (wait_active_child(&status) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return 1;
         owner = shm_claim_key(0);
         if (owner < 0) { fprintf(stderr, "FAIL inherited child release\n"); return 1; }
         shm_release_claim(owner, 0);
     }
     id=shm_do_get(12345,4096,K_IPC_CREAT|K_IPC_EXCL); if(check(id>0,"create")) return 1;
     again=shm_do_get(12345,4096,K_IPC_CREAT); if(check(again==id,"reuse")) return 1;
-    if(pipe(p)) return 1;
-    c=fork(); if(c<0)return 1;
-    if(c==0){ long lock=shm_claim_key(0); char x='L'; close(p[0]); if(lock<0)_exit(2); if(write(p[1],&x,1)!=1)_exit(4); pause(); _exit(3); }
-    close(p[1]); { char x; if(read(p[0],&x,1)!=1)return 1; }
+    int lifeline[2];
+    if (pipe(p) != 0 || pipe(lifeline) != 0) return 1;
+    c = fork();
+    if (c < 0) return 1;
+    if (c == 0) {
+        char x = 'L';
+        ssize_t n;
+        close(p[0]); close(lifeline[1]);
+        long lock = shm_claim_key(0);
+        if (lock < 0) _exit(2);
+        do { n = write(p[1], &x, 1); } while (n < 0 && errno == EINTR);
+        if (n != 1) _exit(4);
+        close(p[1]);
+        do { n = read(lifeline[0], &x, 1); } while (n < 0 && errno == EINTR);
+        _exit(n == 0 ? 0 : 3);
+    }
+    active_child = c;
+    owner_lifeline = lifeline[1];
+    close(p[1]); close(lifeline[0]);
+    {
+        char x;
+        ssize_t n;
+        do { n = read(p[0], &x, 1); } while (n < 0 && errno == EINTR);
+        close(p[0]);
+        if (n != 1 || x != 'L') return 1;
+    }
     r=shm_do_get(12346,4096,K_IPC_CREAT);
     if(check(r==-ERR_AGAIN,"concurrent creator is nonwaiting"))return 1;
     r=shm_do_ctl(id,K_IPC_RMID,0);
     if(check(r==-ERR_AGAIN,"concurrent RMID is nonwaiting"))return 1;
     r=shm_open_seg(id,1); if(check(r>=0,"busy RMID leaves segment intact"))return 1; SVC(NR_CLOSE,r,0,0);
-    kill(c,SIGKILL); if(waitpid(c,&st,0)!=c || !WIFSIGNALED(st))return 1;
+    if (kill(c, SIGKILL) != 0 || wait_active_child(&st) != c ||
+        !WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) return 1;
+    close(owner_lifeline);
+    owner_lifeline = -1;
     r=shm_claim_key(0); if(check(r>=0,"sigkill releases lock"))return 1; shm_release_claim(r,0);
     r=shm_do_get(12346,4096,K_IPC_CREAT|K_IPC_EXCL);
     if(check(r>0,"retry after owner crash"))return 1;

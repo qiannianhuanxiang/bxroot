@@ -35,17 +35,29 @@
 
 set -u
 
-SELF_DIR=$(dirname "$0")
-ROOT=$(cd "$SELF_DIR/.." && pwd)
+case "${1-run}:$#" in run:0|run:1|--compile-only:1) ;; *) echo 'usage: RUN_L2S_ENTRYPOINTS.sh [run|--compile-only]' >&2; exit 1 ;; esac
+mode=${1-run}
+ROOT=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd -P) || exit 2
+BASE=$(CDPATH= cd -P -- "${TMPDIR:-/tmp}" && pwd -P) || exit 2
 cd "$ROOT" || exit 2
 
 CC="${CC:-gcc}"
 command -v "$CC" >/dev/null 2>&1 || { echo "❌ 找不到编译器 $CC"; exit 2; }
 
-# 产物放仓库内的临时目录，不写 /tmp（本容器 /tmp 被改坏过）
-OUT_DIR="$ROOT/.tmp-l2s-entry"
-mkdir -p "$OUT_DIR" 2>/dev/null || { echo "❌ 无法创建 $OUT_DIR"; exit 2; }
-BIN="$OUT_DIR/test_l2s_entrypoints"
+umask 077
+uid=$(id -u) || exit 2
+OUT_DIR=$(mktemp -d "${BASE%/}/bxroot-l2s-entry-XXXXXX") || exit 2
+case "$OUT_DIR" in "${BASE%/}"/bxroot-l2s-entry-??????) ;; *) exit 2 ;; esac
+cleanup() {
+    if [ ! -L "$OUT_DIR" ] && [ -d "$OUT_DIR" ] &&
+       [ "$(CDPATH= cd -P -- "$OUT_DIR" && pwd -P)" = "$OUT_DIR" ] &&
+       [ "$(stat -c '%a:%u' -- "$OUT_DIR")" = "700:$uid" ]; then
+        rm -rf -- "${OUT_DIR:?}"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 echo "== l2s stat 伪装：多入口契约 =="
 
@@ -53,13 +65,14 @@ echo "== l2s stat 伪装：多入口契约 =="
 rc=1
 i=1
 while [ "$i" -le 8 ]; do
-    # shellcheck disable=SC2086
-    "$CC" -std=c11 -O1 -Wall -Wextra -D_GNU_SOURCE= -Isrc/l2s \
+    BIN="$OUT_DIR/probe-$i"
+    LC_ALL=C timeout --kill-after=2s 60s "$CC" -std=c11 -O1 -Wall -Wextra -Werror -D_GNU_SOURCE= -Isrc/l2s \
         -o "$BIN" \
         test/test_l2s_entrypoints.c src/l2s/l2s.c src/l2s/l2s-runtime.c \
         2>"$OUT_DIR/cc.err"
     rc=$?
     [ "$rc" -eq 0 ] && break
+    case "$rc" in 124|137) cat "$OUT_DIR/cc.err" >&2; exit "$rc" ;; esac
     if ! grep -q 'internal compiler error' "$OUT_DIR/cc.err" 2>/dev/null; then
         echo "❌ 编译失败（非 ICE，是真错误）"
         cat "$OUT_DIR/cc.err"
@@ -73,11 +86,23 @@ if [ "$rc" -ne 0 ]; then
     exit 2
 fi
 
+if [ -L "$BIN" ] || [ ! -f "$BIN" ] || [ ! -s "$BIN" ] || [ ! -x "$BIN" ]; then
+    echo 'FAIL: l2s entrypoints compiler did not produce an executable file' >&2
+    exit 1
+fi
+if [ "$mode" = --compile-only ]; then
+    echo L2S_ENTRYPOINTS_COMPILE_PASS
+    exit 0
+fi
 # 测试自己会建/删沙箱目录，工作目录给它 $OUT_DIR，避免污染仓库根
-cd "$OUT_DIR" || exit 2
-"$BIN"
-rc=$?
-cd "$ROOT" || exit 2
-
-rm -rf "$OUT_DIR"
-exit "$rc"
+rc=0
+(cd "$OUT_DIR" && TMPDIR="$OUT_DIR" timeout --kill-after=5s 45s "$BIN") >"$OUT_DIR/probe.log" 2>&1 || rc=$?
+cat "$OUT_DIR/probe.log" || exit 1
+[ "$rc" -eq 0 ] || exit "$rc"
+hits=$(grep -Fxc -- 'RESULT: PASS' "$OUT_DIR/probe.log") || {
+    case $? in 1) hits=0 ;; *) hits=error ;; esac
+}
+[ "$hits" = 1 ] || {
+    echo "FAIL: l2s entrypoints expected one 'RESULT: PASS', got $hits" >&2
+    exit 1
+}

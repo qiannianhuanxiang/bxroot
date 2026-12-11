@@ -23,6 +23,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "l2s-runtime.h"
@@ -107,6 +109,7 @@ static const l2s_rt_ops REAL_OPS = {
 /* ------------------------------------------------------------------ */
 
 static char g_root[PATH_MAX];
+static struct stat g_root_identity;
 
 /* 递归删除，跳过符号链接（不能跟随，否则会删到链目标）。 */
 static void rm_tree(const char *path)
@@ -127,8 +130,9 @@ static void rm_tree(const char *path)
             char child[PATH_MAX];
             if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
                 continue;
-            snprintf(child, sizeof(child), "%s/%s", path, e->d_name);
-            rm_tree(child);
+            int n = snprintf(child, sizeof(child), "%s/%s", path, e->d_name);
+            if (n >= 0 && (size_t)n < sizeof(child))
+                rm_tree(child);
         }
         closedir(d);
     }
@@ -137,9 +141,14 @@ static void rm_tree(const char *path)
 
 static void sandbox_make(const char *tag)
 {
-    { char tmpl[64]; snprintf(tmpl, sizeof tmpl, "l2srt-%s-%d", tag, (int)getpid()); char tb[PATH_MAX]; if (bx_tmppath(tb, sizeof tb, tmpl) != 0) { fputs("TMPDIR too long\n", stderr); exit(2); } snprintf(g_root, sizeof(g_root), "%s", tb); }
-    rm_tree(g_root);
-    if (mkdir(g_root, 0700) != 0) {
+    char tmpl[64];
+    int n = snprintf(tmpl, sizeof(tmpl), "l2srt-%s-XXXXXX", tag);
+    if (n < 0 || (size_t)n >= sizeof(tmpl) ||
+        bx_tmppath(g_root, sizeof(g_root), tmpl) != 0) {
+        fputs("fixture path too long\n", stderr);
+        exit(2);
+    }
+    if (mkdtemp(g_root) == NULL || lstat(g_root, &g_root_identity) != 0) {
         fprintf(stderr, "cannot create sandbox %s: %s\n", g_root, strerror(errno));
         exit(2);
     }
@@ -147,6 +156,14 @@ static void sandbox_make(const char *tag)
 
 static void sandbox_drop(void)
 {
+    struct stat current;
+
+    if (lstat(g_root, &current) != 0 || !S_ISDIR(current.st_mode) ||
+        current.st_dev != g_root_identity.st_dev || current.st_ino != g_root_identity.st_ino ||
+        current.st_uid != g_root_identity.st_uid || (current.st_mode & 0777) != 0700) {
+        fputs("fixture directory changed; not cleaning it\n", stderr);
+        exit(2);
+    }
     rm_tree(g_root);
 }
 
@@ -220,6 +237,15 @@ static l2s_config cfg_central(void)
 /* A1. 首次链接：内容搬家 + 三层结构                                    */
 /* ================================================================== */
 
+static void require_l2s_init(const l2s_rt_ops *ops, const l2s_config *cfg)
+{
+    int rc = l2s_rt_init(ops, cfg);
+    if (rc != 0) {
+        fprintf(stderr, "FAIL: l2s fixture initialization rc=%d\n", rc);
+        exit(2);
+    }
+}
+
 static void t_first_link(void)
 {
     l2s_config cfg = cfg_beside();
@@ -230,7 +256,7 @@ static void t_first_link(void)
 
     CASE("A1 首次链接建立三层结构，两个客户路径都能读到内容");
     sandbox_make("first");
-    l2s_rt_init(&REAL_OPS, &cfg);
+    require_l2s_init(&REAL_OPS, &cfg);
     l2s_rt_reset_stats();
 
     sp(a, sizeof(a), "a.txt");
@@ -276,7 +302,7 @@ static void t_more_links(void)
 
     CASE("A2 再次链接只改旁路计数，数据文件名恒定不变");
     sandbox_make("more");
-    l2s_rt_init(&REAL_OPS, &cfg);
+    require_l2s_init(&REAL_OPS, &cfg);
     l2s_rt_reset_stats();
 
     sp(a, sizeof(a), "x");
@@ -341,7 +367,7 @@ static void t_unlink_decrement(void)
 
     CASE("A3 删掉一条链接只是递减旁路计数，其余路径仍可读");
     sandbox_make("unlink");
-    l2s_rt_init(&REAL_OPS, &cfg);
+    require_l2s_init(&REAL_OPS, &cfg);
     l2s_rt_reset_stats();
 
     sp(a, sizeof(a), "p");
@@ -391,7 +417,7 @@ static void t_no_rename_regression(void)
 
     CASE("A3b 回归：加链长不得改动数据文件名（否则命中官方运行时缓存缺陷）");
     sandbox_make("norename");
-    l2s_rt_init(&REAL_OPS, &cfg);
+    require_l2s_init(&REAL_OPS, &cfg);
 
     sp(a, sizeof(a), "orig");
     sp(b, sizeof(b), "l1");
@@ -469,7 +495,7 @@ static void t_stat_size_is_real(void)
 
     CASE("A11 patch_stat 回填真实 size（不是链接长度）");
     sandbox_make("statsize");
-    l2s_rt_init(&REAL_OPS, &cfg);
+    require_l2s_init(&REAL_OPS, &cfg);
     l2s_rt_reset_stats();
 
     sp(a, sizeof(a), "s.txt");
@@ -544,7 +570,7 @@ static void t_readlink_rewrite(void)
 
     CASE("A4 readlink 对伪造链接报告失败哨兵，真符号链接不受影响");
     sandbox_make("readlink");
-    l2s_rt_init(&REAL_OPS, &cfg);
+    require_l2s_init(&REAL_OPS, &cfg);
     l2s_rt_reset_stats();
 
     sp(a, sizeof(a), "orig.txt");
@@ -614,7 +640,7 @@ static void t_stat_patch(void)
 
     CASE("A5 stat 报出链长而不是 1，且不再是符号链接");
     sandbox_make("stat");
-    l2s_rt_init(&REAL_OPS, &cfg);
+    require_l2s_init(&REAL_OPS, &cfg);
     l2s_rt_reset_stats();
 
     sp(a, sizeof(a), "s1");
@@ -675,7 +701,7 @@ static void t_dirent_type(void)
 
     CASE("A5b 目录项 d_type：伪造链接报普通文件，真符号链接不受影响");
     sandbox_make("dtype");
-    l2s_rt_init(&REAL_OPS, &cfg);
+    require_l2s_init(&REAL_OPS, &cfg);
     l2s_rt_reset_stats();
 
     sp(a, sizeof(a), "f1");
@@ -744,7 +770,7 @@ static void t_dents64_buffer(void)
 
     CASE("A5c getdents64 缓冲改写：只改伪造链接，损坏缓冲立即停手");
     sandbox_make("dents");
-    l2s_rt_init(&REAL_OPS, &cfg);
+    require_l2s_init(&REAL_OPS, &cfg);
 
     sp(a, sizeof(a), "g1");
     sp(b, sizeof(b), "g2");
@@ -838,7 +864,7 @@ static void t_central_dir(void)
     CASE("A6 集中目录布局：中间层落在 PROOT_L2S_DIR 里，不在文件旁边");
     sandbox_make("central");
     cfg = cfg_central();           /* 沙箱换过了，重建 */
-    l2s_rt_init(&REAL_OPS, &cfg);
+    require_l2s_init(&REAL_OPS, &cfg);
     l2s_rt_reset_stats();
 
     sp(a, sizeof(a), "f1");
@@ -897,7 +923,7 @@ static void t_link_from_fake(void)
 
     CASE("A7 从一个已是伪造链接的路径再链接，仍走加链长分支");
     sandbox_make("fromfake");
-    l2s_rt_init(&REAL_OPS, &cfg);
+    require_l2s_init(&REAL_OPS, &cfg);
     l2s_rt_reset_stats();
 
     sp(a, sizeof(a), "base");
@@ -922,9 +948,229 @@ static void t_link_from_fake(void)
 }
 
 /* ================================================================== */
-/* A8. 目录不能被链接                                                   */
+/* A7b. 跨目录和混合路径下的链接与计数                                   */
 /* ================================================================== */
 
+static void t_relative_aliases(void)
+{
+    l2s_config cfg = cfg_beside();
+    char cwd[PATH_MAX], absolute[PATH_MAX], deep[256] = "dst";
+    char buf[32];
+    struct stat st;
+    int saved = open(".", O_RDONLY | O_DIRECTORY);
+
+    CASE("A7b 相对跨目录、混合绝对路径和深目录中的别名可读且共享计数");
+    if (saved < 0)
+        exit(2);
+    sandbox_make("relative");
+    if (chdir(g_root) != 0 || getcwd(cwd, sizeof(cwd)) == NULL)
+        exit(2);
+    if (mkdir("src", 0700) != 0 || mkdir("dst", 0700) != 0)
+        exit(2);
+    for (int i = 0; i < 65; ++i) {
+        strcat(deep, "/d");
+        if (mkdir(deep, 0700) != 0)
+            exit(2);
+    }
+    strcat(deep, "/alias");
+    int n = snprintf(absolute, sizeof(absolute), "%s/dst/absolute", cwd);
+    if (n < 0 || (size_t)n >= sizeof(absolute))
+        exit(2);
+
+    require_l2s_init(&REAL_OPS, &cfg);
+    write_file("src/a", "same-body");
+    CHECK_EQ_I(l2s_rt_link("src/a", "dst/relative"), 0);
+    CHECK_EQ_I(l2s_rt_link("dst/relative", absolute), 0);
+    CHECK_EQ_I(l2s_rt_link("src/a", deep), 0);
+    const char *aliases[] = { "src/a", "dst/relative", absolute, deep };
+    for (size_t i = 0; i < sizeof(aliases) / sizeof(aliases[0]); ++i) {
+        read_file(aliases[i], buf, sizeof(buf));
+        CHECK(strcmp(buf, "same-body") == 0);
+        if (lstat(aliases[i], &st) == 0) {
+            l2s_rt_patch_stat(&st, aliases[i]);
+            CHECK_EQ_I(st.st_nlink, 4);
+        } else {
+            CHECK(0);
+        }
+    }
+    n = snprintf(absolute, sizeof(absolute), "%s/dst/first", cwd);
+    if (n < 0 || (size_t)n >= sizeof(absolute))
+        exit(2);
+    write_file("src/first", "first-body");
+    CHECK_EQ_I(l2s_rt_link("src/first", absolute), 0);
+    read_file(absolute, buf, sizeof(buf));
+    CHECK(strcmp(buf, "first-body") == 0);
+
+    /* Parent components at the destination cannot be reversed by adding
+     * another '..'. The fallback still links to the original file. */
+    CHECK_EQ_I(l2s_rt_link("src/a", "dst/../dst/parent"), 0);
+    read_file("dst/parent", buf, sizeof(buf));
+    CHECK(strcmp(buf, "same-body") == 0);
+    CHECK_EQ_I(l2s_rt_unlink("dst/relative"), 0);
+    CHECK(lstat("dst/relative", &st) == -1 && errno == ENOENT);
+    read_file("dst/parent", buf, sizeof(buf));
+    CHECK(strcmp(buf, "same-body") == 0);
+    if (lstat("src/a", &st) == 0) {
+        l2s_rt_patch_stat(&st, "src/a");
+        CHECK_EQ_I(st.st_nlink, 4);
+    } else {
+        CHECK(0);
+    }
+    /* One lexical component leads to a directory two levels deep. */
+    if (symlink("dst/d", "outdir") != 0)
+        exit(2);
+    CHECK_EQ_I(l2s_rt_link("src/a", "outdir/symlink-parent"), 0);
+    read_file("dst/d/symlink-parent", buf, sizeof(buf));
+    CHECK(strcmp(buf, "same-body") == 0);
+    CHECK_EQ_I(l2s_rt_unlink("outdir/symlink-parent"), 0);
+    CHECK(lstat("dst/d/symlink-parent", &st) == -1 && errno == ENOENT);
+    if (lstat("src/a", &st) == 0) {
+        l2s_rt_patch_stat(&st, "src/a");
+        CHECK_EQ_I(st.st_nlink, 4);
+    } else {
+        CHECK(0);
+    }
+    /* First publication must handle a symlink below an ordinary component,
+     * not just a destination whose first directory is a symlink. */
+    if (symlink("d/d", "dst/jump") != 0)
+        exit(2);
+    write_file("src/nested", "nested-body");
+    CHECK_EQ_I(l2s_rt_link("src/nested", "dst/jump/first-alias"), 0);
+    read_file("src/nested", buf, sizeof(buf));
+    CHECK(strcmp(buf, "nested-body") == 0);
+    read_file("dst/d/d/first-alias", buf, sizeof(buf));
+    CHECK(strcmp(buf, "nested-body") == 0);
+    if (lstat("dst/jump/first-alias", &st) == 0) {
+        l2s_rt_patch_stat(&st, "dst/jump/first-alias");
+        CHECK_EQ_I(st.st_nlink, 2);
+    } else {
+        CHECK(0);
+    }
+    if (fchdir(saved) != 0)
+        exit(2);
+    close(saved);
+    sandbox_drop();
+}
+
+static const char *fault_read_path;
+enum mid_read_fault { READ_EMPTY, READ_NO_ERRNO, READ_FULL, READ_EMBEDDED_NUL };
+static enum mid_read_fault mid_read_fault;
+
+static ssize_t fault_mid_readlink(const char *path, char *target, size_t size)
+{
+    if (strcmp(path, fault_read_path) != 0)
+        return readlink(path, target, size);
+    if (mid_read_fault == READ_NO_ERRNO)
+        return -1; /* Deliberately leave the incoming errno unchanged. */
+    errno = 0;
+    if (mid_read_fault == READ_FULL) {
+        memset(target, 'a', size);
+        return (ssize_t)size;
+    }
+    if (mid_read_fault == READ_EMBEDDED_NUL) {
+        ssize_t len = readlink(path, target, size);
+        if (len < 0)
+            return len;
+        if (size - (size_t)len < 2) {
+            errno = ENOSPC;
+            return -1;
+        }
+        target[len] = '\0';
+        target[len + 1] = 'x';
+        return len + 2;
+    }
+    return 0;
+}
+
+static void t_invalid_mid_target(void)
+{
+    l2s_config cfg = cfg_beside();
+    l2s_rt_ops ops = REAL_OPS;
+    char a[PATH_MAX], b[PATH_MAX], c[PATH_MAX], mid[PATH_MAX], final[PATH_MAX];
+    struct stat st;
+
+    CASE("A7c 异常的中间层读取结果报错，不发布新别名");
+    sandbox_make("empty-mid");
+    sp(a, sizeof(a), "a");
+    sp(b, sizeof(b), "b");
+    sp(c, sizeof(c), "c");
+    write_file(a, "body");
+    CHECK_EQ_I(l2s_rt_init(&REAL_OPS, &cfg), 0);
+    CHECK_EQ_I(l2s_rt_link(a, b), 0);
+    CHECK_EQ_I(l2s_make_paths_ex(&cfg, a, 1, 2, NULL, mid, final), L2S_OK);
+    fault_read_path = mid;
+    ops.readlink = fault_mid_readlink;
+    CHECK_EQ_I(l2s_rt_init(&ops, &cfg), 0);
+    const struct {
+        enum mid_read_fault fault;
+        int error;
+    } cases[] = {
+        { READ_EMPTY, -EINVAL },
+        { READ_NO_ERRNO, -EIO },
+        { READ_FULL, -ENAMETOOLONG },
+        { READ_EMBEDDED_NUL, -EINVAL },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        mid_read_fault = cases[i].fault;
+        CHECK_EQ_I(l2s_rt_link(b, c), cases[i].error);
+        CHECK(lstat(c, &st) == -1 && errno == ENOENT);
+    }
+    CHECK_EQ_I(l2s_rt_init(&REAL_OPS, &cfg), 0);
+    fault_read_path = NULL;
+    if (lstat(a, &st) == 0) {
+        l2s_rt_patch_stat(&st, a);
+        CHECK_EQ_I(st.st_nlink, 2);
+    } else {
+        CHECK(0);
+    }
+    sandbox_drop();
+}
+
+static const char *fault_lstat_path;
+static unsigned fault_lstat_calls;
+static unsigned fault_lstat_at;
+
+static int fault_link_lstat(const char *path, struct stat *st)
+{
+    if (strcmp(path, fault_lstat_path) == 0 && ++fault_lstat_calls == fault_lstat_at)
+        return -1; /* Do not set errno. */
+    return lstat(path, st);
+}
+
+static void t_destination_probe_failure(void)
+{
+    l2s_config cfg = cfg_beside();
+    l2s_rt_ops ops = REAL_OPS;
+    char src[PATH_MAX], dst[PATH_MAX], contents[32];
+    struct stat st;
+
+    CASE("A7d 目标探测或源复核未给出错误码时拒绝建链");
+    sandbox_make("destination-probe");
+    sp(src, sizeof(src), "source");
+    sp(dst, sizeof(dst), "destination");
+    write_file(src, "ordinary payload");
+    ops.lstat = fault_link_lstat;
+    CHECK_EQ_I(l2s_rt_init(&ops, &cfg), 0);
+    for (unsigned i = 0; i < 3; ++i) {
+        fault_lstat_path = i == 0 ? dst : src;
+        /* Source lstat is called once for input, once for classification,
+         * and once more just before the first source rename. */
+        fault_lstat_at = i == 2 ? 3 : 1;
+        fault_lstat_calls = 0;
+        errno = ENOENT;
+        CHECK_EQ_I(l2s_rt_link(src, dst), -EIO);
+        CHECK_EQ_I(fault_lstat_calls, fault_lstat_at);
+        CHECK(lstat(src, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1);
+        CHECK(lstat(dst, &st) == -1 && errno == ENOENT);
+        read_file(src, contents, sizeof(contents));
+        CHECK(strcmp(contents, "ordinary payload") == 0);
+    }
+    CHECK_EQ_I(l2s_rt_init(&REAL_OPS, &cfg), 0);
+    fault_lstat_path = NULL;
+    sandbox_drop();
+}
+
+/* A8. 目录不能被链接。 */
 static void t_dir_refused(void)
 {
     l2s_config cfg = cfg_beside();
@@ -933,7 +1179,7 @@ static void t_dir_refused(void)
 
     CASE("A8 目录链接被拒（EPERM），与真实 link(2) 一致");
     sandbox_make("dirref");
-    l2s_rt_init(&REAL_OPS, &cfg);
+    require_l2s_init(&REAL_OPS, &cfg);
 
     sp(d, sizeof(d), "adir");
     sp(l, sizeof(l), "alink");
@@ -956,7 +1202,7 @@ static void t_passthru(void)
 
     CASE("A9 非伪造路径的 unlink/rename 透传；link 则是模拟入口");
     sandbox_make("pass");
-    l2s_rt_init(&REAL_OPS, &cfg);
+    require_l2s_init(&REAL_OPS, &cfg);
     l2s_rt_reset_stats();
 
     sp(a, sizeof(a), "ordinary");
@@ -1021,7 +1267,7 @@ static void t_disabled(void)
     }
     {
         l2s_config back = cfg_beside();
-        l2s_rt_init(&REAL_OPS, &back);   /* 复位，免得影响后续用例 */
+        require_l2s_init(&REAL_OPS, &back);   /* 复位，免得影响后续用例 */
     }
     sandbox_drop();
 }
@@ -1038,18 +1284,25 @@ static void t_disabled(void)
 
 typedef struct {
     char name[128];      /* 仅 basename */
+    ino_t ino;           /* 改名保留身份；同名重新创建则换 inode。 */
     int is_link;
-    char target[256];    /* is_link 时有效 */
+    char target[256];    /* is_link 时为链接目标，否则为内容 */
 } mfs_ent;
 
 static mfs_ent g_mfs[MFS_MAX];
 static int g_mfs_n;
+static ino_t g_mfs_next_ino;
 static int g_fail_on;       /* 让指定操作失败 */
 static int g_fail_errno;
+static const char *g_fail_unlink_path;
+static const char *g_late_target;
+static int g_fail_unlink_hits;
+static int g_write_small_calls;
 
 #define FAIL_RENAME 1
 #define FAIL_SYMLINK 2
 #define FAIL_LSTAT 3
+#define FAIL_WRITE_SMALL 4
 
 static mfs_ent *mfs_find(const char *path)
 {
@@ -1071,19 +1324,23 @@ static mfs_ent *mfs_add(const char *path)
     e = &g_mfs[g_mfs_n++];
     b = b == NULL ? path : b + 1;
     snprintf(e->name, sizeof(e->name), "%s", b);
+    e->ino = ++g_mfs_next_ino;
     e->is_link = 0;
     e->target[0] = '\0';
     return e;
 }
+
+static int mfs_has_small(const char *p);
 
 static int mfs_lstat(const char *p, struct stat *st)
 {
     mfs_ent *e;
     if (g_fail_on == FAIL_LSTAT) { errno = g_fail_errno; return -1; }
     e = mfs_find(p);
-    if (e == NULL) { errno = ENOENT; return -1; }
+    if (e == NULL && !mfs_has_small(p)) { errno = ENOENT; return -1; }
     memset(st, 0, sizeof(*st));
-    st->st_mode = e->is_link ? S_IFLNK : S_IFREG;
+    st->st_mode = e != NULL && e->is_link ? S_IFLNK : S_IFREG;
+    st->st_ino = e != NULL ? e->ino : 0;
     st->st_nlink = 1;
     return 0;
 }
@@ -1093,6 +1350,13 @@ static int mfs_symlink(const char *t, const char *l)
     mfs_ent *e;
     if (g_fail_on == FAIL_SYMLINK) { errno = g_fail_errno; return -1; }
     if (mfs_find(l) != NULL) { errno = EEXIST; return -1; }
+    if (g_late_target != NULL && strcmp(l, g_late_target) == 0) {
+        e = mfs_add(l);
+        if (e == NULL) { errno = ENOSPC; return -1; }
+        memcpy(e->target, "late target", sizeof("late target"));
+        errno = EEXIST;
+        return -1;
+    }
     e = mfs_add(l);
     if (e == NULL) { errno = ENOSPC; return -1; }
     e->is_link = 1;
@@ -1100,29 +1364,48 @@ static int mfs_symlink(const char *t, const char *l)
     return 0;
 }
 
-static int mfs_rename(const char *o, const char *n)
+static void mfs_remove(mfs_ent *e)
 {
-    mfs_ent *e;
-    if (g_fail_on == FAIL_RENAME) { errno = g_fail_errno; return -1; }
-    e = mfs_find(o);
-    if (e == NULL) { errno = ENOENT; return -1; }
-    {
-        const char *b = strrchr(n, '/');
-        b = b == NULL ? n : b + 1;
-        snprintf(e->name, sizeof(e->name), "%s", b);
-    }
-    return 0;
-}
+    int i = (int)(e - g_mfs);
 
-static int mfs_unlink(const char *p)
-{
-    int i;
-    mfs_ent *e = mfs_find(p);
-    if (e == NULL) { errno = ENOENT; return -1; }
-    i = (int)(e - g_mfs);
     memmove(&g_mfs[i], &g_mfs[i + 1],
             (size_t)(g_mfs_n - i - 1) * sizeof(g_mfs[0]));
     g_mfs_n--;
+}
+
+static int mfs_rename(const char *o, const char *n)
+{
+    const char *b = strrchr(n, '/');
+    mfs_ent *e, *dst;
+
+    if (g_fail_on == FAIL_RENAME) { errno = g_fail_errno; return -1; }
+    e = mfs_find(o);
+    if (e == NULL) { errno = ENOENT; return -1; }
+    dst = mfs_find(n);
+    if (dst == e)
+        return 0;
+    if (dst != NULL) {
+        /* 在同一次回调内替换目标；数组压缩后重新定位源。 */
+        mfs_remove(dst);
+        e = mfs_find(o);
+    }
+    snprintf(e->name, sizeof(e->name), "%s", b == NULL ? n : b + 1);
+    return 0;
+}
+
+static int mfs_unlink_small(const char *p);
+
+static int mfs_unlink(const char *p)
+{
+    mfs_ent *e = mfs_find(p);
+    if (g_fail_unlink_path != NULL && strcmp(p, g_fail_unlink_path) == 0) {
+        g_fail_unlink_hits++;
+        errno = g_fail_errno;
+        return -1;
+    }
+    if (e == NULL)
+        return mfs_unlink_small(p);
+    mfs_remove(e);
     return 0;
 }
 
@@ -1137,11 +1420,29 @@ static ssize_t mfs_readlink(const char *p, char *b, size_t s)
     return (ssize_t)n;
 }
 
+/* 该 mock 只存 basename；跟随链接以检查客户名字能否读到数据。 */
+static const mfs_ent *mfs_follow(const char *p)
+{
+    for (int i = 0; i < MFS_MAX; i++) {
+        const mfs_ent *e = mfs_find(p);
+        if (e == NULL || !e->is_link)
+            return e;
+        p = e->target;
+    }
+    return NULL;
+}
+
 static int mfs_access(const char *p, int m)
 {
     (void)m;
-    if (mfs_find(p) == NULL) { errno = ENOENT; return -1; }
+    if (mfs_follow(p) == NULL) { errno = ENOENT; return -1; }
     return 0;
+}
+
+static int mfs_has_content(const char *p, const char *text)
+{
+    const mfs_ent *e = mfs_follow(p);
+    return e != NULL && strcmp(e->target, text) == 0;
 }
 
 /* 内存 FS 的旁路小文件：单独一张表，避免与目录项混淆 */
@@ -1161,6 +1462,22 @@ static mfs_small *small_find(const char *p)
     return NULL;
 }
 
+static int mfs_has_small(const char *p)
+{
+    return small_find(p) != NULL;
+}
+
+static int mfs_unlink_small(const char *p)
+{
+    mfs_small *e = small_find(p);
+    if (e != NULL) {
+        *e = g_small[--g_small_n];
+        return 0;
+    }
+    errno = ENOENT;
+    return -1;
+}
+
 static int mfs_read_small(const char *p, char *buf, size_t bufsz, size_t *out_len)
 {
     mfs_small *e = small_find(p);
@@ -1177,6 +1494,7 @@ static int mfs_read_small(const char *p, char *buf, size_t bufsz, size_t *out_le
 static int mfs_write_small(const char *p, const char *buf, size_t len)
 {
     mfs_small *e = small_find(p);
+    g_write_small_calls++;
     if (e == NULL) {
         const char *b = strrchr(p, '/');
         if (g_small_n >= MFS_SMALL_MAX)
@@ -1184,7 +1502,11 @@ static int mfs_write_small(const char *p, const char *buf, size_t len)
         e = &g_small[g_small_n++];
         b = b == NULL ? p : b + 1;
         snprintf(e->name, sizeof(e->name), "%s", b);
+        e->len = 0;
     }
+    /* 文件可能已创建，但写入失败；回调只返回错误，不设置 errno。 */
+    if (g_fail_on == FAIL_WRITE_SMALL)
+        return -ENOSPC;
     if (len >= sizeof(e->data))
         return -ENAMETOOLONG;
     memcpy(e->data, buf, len);
@@ -1202,10 +1524,15 @@ static void mfs_reset(void)
 {
     memset(g_mfs, 0, sizeof(g_mfs));
     g_mfs_n = 0;
+    g_mfs_next_ino = 0;
     memset(g_small, 0, sizeof(g_small));
     g_small_n = 0;
     g_fail_on = 0;
     g_fail_errno = 0;
+    g_fail_unlink_path = NULL;
+    g_late_target = NULL;
+    g_fail_unlink_hits = 0;
+    g_write_small_calls = 0;
 }
 
 /* ================================================================== */
@@ -1220,7 +1547,7 @@ static void t_fail_rename(void)
     CASE("B1 首次链接中 rename 失败：如实上抛 errno，不当成功");
     mfs_reset();
     cfg.l2s_dir = NULL;
-    l2s_rt_init(&MFS_OPS, &cfg);
+    require_l2s_init(&MFS_OPS, &cfg);
 
     mfs_add("/w/a");
     g_fail_on = FAIL_RENAME;
@@ -1229,6 +1556,11 @@ static void t_fail_rename(void)
     rc = l2s_rt_link("/w/a", "/w/b");
     CHECK_EQ_I(rc, -ENOSPC);
     CHECK_EQ_I(g_mfs_n, 1);   /* 没有留下中间层或数据文件 */
+
+    g_fail_errno = 0;
+    CHECK_EQ_I(l2s_rt_link("/w/a", "/w/b"), -EIO);
+    CHECK_EQ_I(g_mfs_n, 1);
+    CHECK(mfs_find("/w/a") != NULL && mfs_find("/w/b") == NULL);
 }
 
 /* ================================================================== */
@@ -1244,7 +1576,7 @@ static void t_rollback_symlink(void)
     CASE("B2 中间层 symlink 失败：数据文件被搬回原位，客户文件不丢");
     mfs_reset();
     cfg.l2s_dir = NULL;
-    l2s_rt_init(&MFS_OPS, &cfg);
+    require_l2s_init(&MFS_OPS, &cfg);
 
     mfs_add("/w/a");
     g_fail_on = FAIL_SYMLINK;
@@ -1252,6 +1584,9 @@ static void t_rollback_symlink(void)
 
     rc = l2s_rt_link("/w/a", "/w/b");
     CHECK_EQ_I(rc, -EACCES);
+    g_fail_errno = 0;
+    CHECK_EQ_I(l2s_rt_link("/w/a", "/w/b"), -EIO);
+    CHECK_EQ_I(g_mfs_n, 1);
 
     /* 关键：原始数据必须回到 /w/a，不能因为中途失败而丢文件 */
     e = mfs_find("/w/a");
@@ -1276,7 +1611,7 @@ static void t_broken_chain(void)
     CASE("B3 链损坏时 unlink 仍能删掉客户路径，不把错误甩给用户");
     mfs_reset();
     cfg.l2s_dir = NULL;
-    l2s_rt_init(&MFS_OPS, &cfg);
+    require_l2s_init(&MFS_OPS, &cfg);
 
     /* 建一个指向不存在中间层的悬空链接 */
     CHECK_EQ_I(mfs_symlink("/w/.l2s.gone0001", "/w/broken"), 0);
@@ -1298,7 +1633,7 @@ static void t_nlink_overflow(void)
     CASE("B4 链接数达到 9999 上限时拒绝再加，返回 EMLINK");
     mfs_reset();
     cfg.l2s_dir = NULL;
-    l2s_rt_init(&MFS_OPS, &cfg);
+    require_l2s_init(&MFS_OPS, &cfg);
 
     /* 搭一条链：中间层 -> 数据文件，客户路径 -> 中间层 */
     CHECK_EQ_I(mfs_symlink("/w/.l2s.a0001.0002", "/w/.l2s.a0001"), 0);
@@ -1308,6 +1643,699 @@ static void t_nlink_overflow(void)
 
     rc = l2s_rt_link("/w/a", "/w/b");
     CHECK_EQ_I(rc, -EMLINK);
+}
+
+/* B5-B9 都使用运行时建立的链，以及可经客户名字读取的真实 mock 内容。 */
+#define MFS_MID "/w/.l2s.a0001"
+#define MFS_FINAL MFS_MID ".0002"
+#define MFS_CNT MFS_FINAL ".cnt"
+#define MFS_PAYLOAD "original payload"
+
+static void mfs_link_fixture(void)
+{
+    l2s_config cfg = cfg_beside();
+    mfs_ent *e;
+
+    mfs_reset();
+    require_l2s_init(&MFS_OPS, &cfg);
+    l2s_rt_reset_stats();
+    e = mfs_add("/w/a");
+    CHECK(e != NULL);
+    if (e != NULL)
+        memcpy(e->target, MFS_PAYLOAD, sizeof(MFS_PAYLOAD));
+}
+
+static void mfs_check_count(const char *expected)
+{
+    char buf[32];
+    size_t len;
+    int rc = mfs_read_small(MFS_CNT, buf, sizeof(buf), &len);
+
+    CHECK_EQ_I(rc, 0);
+    if (rc == 0)
+        CHECK(strcmp(buf, expected) == 0);
+}
+
+static void mfs_bind_pair(void)
+{
+    mfs_link_fixture();
+    CHECK_EQ_I(l2s_rt_link("/w/a", "/w/b"), 0);
+    CHECK(mfs_has_content("/w/a", MFS_PAYLOAD));
+    CHECK(mfs_has_content("/w/b", MFS_PAYLOAD));
+    mfs_check_count("2");
+}
+
+static void t_first_count_write_failed(void)
+{
+    struct stat st;
+
+    CASE("B5 首次写 .cnt 返回 -ENOSPC：用返回值而非 errno，恢复原内容");
+    mfs_link_fixture();
+    g_fail_on = FAIL_WRITE_SMALL;
+    errno = EBUSY;
+    /* 代号探测还会产生 ENOENT；无论是哪一个都不是写入失败的错误。 */
+    CHECK_EQ_I(l2s_rt_link("/w/a", "/w/b"), -ENOSPC);
+    CHECK_EQ_I(g_write_small_calls, 1);
+    CHECK(mfs_lstat("/w/a", &st) == 0 && S_ISREG(st.st_mode));
+    CHECK(mfs_has_content("/w/a", MFS_PAYLOAD));
+    CHECK(mfs_find("/w/b") == NULL);
+    CHECK_EQ_I(g_mfs_n, 1);
+    CHECK_EQ_I(g_small_n, 0);  /* 可能创建了空旁路，回滚一并清掉 */
+}
+
+static void t_unlink_guest_failed(void)
+{
+    int writes;
+
+    CASE("B6 客户名字 unlink 失败：不更新 .cnt，两个名字都仍可读");
+    mfs_bind_pair();
+    writes = g_write_small_calls;
+    g_fail_unlink_path = "/w/b";
+    g_fail_errno = EACCES;
+    CHECK_EQ_I(l2s_rt_unlink("/w/b"), -EACCES);
+    CHECK_EQ_I(g_fail_unlink_hits, 1);
+    g_fail_errno = 0;
+    errno = ENOENT;
+    CHECK_EQ_I(l2s_rt_unlink("/w/b"), -EIO);
+    CHECK_EQ_I(g_fail_unlink_hits, 2);
+    CHECK_EQ_I(g_write_small_calls, writes);
+    g_fail_errno = EACCES;
+    CHECK(mfs_has_content("/w/a", MFS_PAYLOAD));
+    CHECK(mfs_has_content("/w/b", MFS_PAYLOAD));
+    CHECK(mfs_find(MFS_MID) != NULL);
+    CHECK(mfs_find(MFS_FINAL) != NULL);
+    mfs_check_count("2");
+
+    /* 删掉另一个名字后，剩余的 b 即使再次被拒也不能触发回收。 */
+    CHECK_EQ_I(l2s_rt_unlink("/w/a"), 0);
+    CHECK_EQ_I(l2s_rt_unlink("/w/b"), -EACCES);
+    CHECK(mfs_has_content("/w/b", MFS_PAYLOAD));
+    mfs_check_count("1");
+}
+
+static int g_update_small_calls;
+
+static int mfs_failed_update_small(const char *path, int delta, unsigned int *out)
+{
+    g_update_small_calls++;
+    CHECK(strcmp(path, MFS_CNT) == 0);
+    CHECK_EQ_I(delta, -1);
+    CHECK(mfs_find("/w/b") == NULL);
+    *out = 0;  /* 失败时不能信任输出值，也不能据此回收。 */
+    return -EIO;
+}
+
+static void t_unlink_count_update_failed(void)
+{
+    l2s_config cfg = cfg_beside();
+    l2s_rt_ops ops = MFS_OPS;
+
+    CASE("B7 客户名字删除后 .cnt 更新失败：unlink 成功，剩余名字仍可读");
+    for (int use_update = 0; use_update <= 1; use_update++) {
+        int writes;
+
+        mfs_bind_pair();
+        writes = g_write_small_calls;
+        g_update_small_calls = 0;
+        if (use_update) {
+            ops.update_small = mfs_failed_update_small;
+            require_l2s_init(&ops, &cfg);
+        } else {
+            g_fail_on = FAIL_WRITE_SMALL;
+        }
+
+        CHECK_EQ_I(l2s_rt_unlink("/w/b"), 0);
+        CHECK_EQ_I(g_update_small_calls, use_update);
+        CHECK_EQ_I(g_write_small_calls, writes + (use_update ? 0 : 1));
+        CHECK(mfs_find("/w/b") == NULL);
+        CHECK(mfs_has_content("/w/a", MFS_PAYLOAD));
+        CHECK(mfs_find(MFS_MID) != NULL);
+        CHECK(mfs_find(MFS_FINAL) != NULL);
+        mfs_check_count("2");
+        l2s_rt_shutdown();
+    }
+}
+
+static void t_unlink_mid_cleanup_failed(void)
+{
+    CASE("B8 最后一条名字已删除：中间层回收失败时保留数据和 .cnt");
+    mfs_bind_pair();
+    CHECK_EQ_I(l2s_rt_unlink("/w/b"), 0);
+    g_fail_unlink_path = MFS_MID;
+    g_fail_errno = EACCES;
+    CHECK_EQ_I(l2s_rt_unlink("/w/a"), 0);
+    CHECK_EQ_I(g_fail_unlink_hits, 1);
+    CHECK(mfs_find("/w/a") == NULL);
+    CHECK(mfs_has_content(MFS_MID, MFS_PAYLOAD));
+    mfs_check_count("0");
+}
+
+static void t_unlink_final_already_missing(void)
+{
+    CASE("B9 最后一条名字已删除：数据已不存在时仍回收 .cnt");
+    mfs_bind_pair();
+    CHECK_EQ_I(l2s_rt_unlink("/w/b"), 0);
+    CHECK_EQ_I(mfs_unlink(MFS_FINAL), 0);
+    CHECK_EQ_I(l2s_rt_unlink("/w/a"), 0);
+    CHECK(mfs_find("/w/a") == NULL);
+    CHECK(mfs_find(MFS_MID) == NULL);
+    CHECK(small_find(MFS_CNT) == NULL);
+}
+
+static void t_first_link_skips_orphans(void)
+{
+    mfs_ent *orphan;
+
+    CASE("B10 有孤儿数据或计数的代号不能被首次建链复用");
+    mfs_link_fixture();
+    orphan = mfs_add(MFS_FINAL);
+    CHECK(orphan != NULL);
+    if (orphan != NULL)
+        memcpy(orphan->target, "keep", sizeof("keep"));
+    CHECK_EQ_I(mfs_write_small("/w/.l2s.a0002.0002.cnt", "0", 1), 0);
+    CHECK_EQ_I(l2s_rt_link("/w/a", "/w/b"), 0);
+    CHECK(mfs_has_content(MFS_FINAL, "keep"));
+    CHECK(mfs_find("/w/.l2s.a0003") != NULL);
+    CHECK(mfs_find(MFS_MID) == NULL);
+    CHECK(small_find("/w/.l2s.a0002.0002.cnt") != NULL);
+    CHECK(mfs_has_content("/w/a", MFS_PAYLOAD));
+    CHECK(mfs_has_content("/w/b", MFS_PAYLOAD));
+}
+
+static void t_first_link_existing_target(void)
+{
+    struct stat st;
+
+    CASE("B11 目标已存在：不移动源文件，也不写 .cnt");
+    mfs_link_fixture();
+    CHECK(mfs_add("/w/b") != NULL);
+    CHECK_EQ_I(l2s_rt_link("/w/a", "/w/b"), -EEXIST);
+    CHECK(mfs_lstat("/w/a", &st) == 0 && S_ISREG(st.st_mode));
+    CHECK(mfs_has_content("/w/a", MFS_PAYLOAD));
+    CHECK_EQ_I(g_write_small_calls, 0);
+    CHECK_EQ_I(g_mfs_n, 2);
+}
+
+static void t_first_link_late_target(void)
+{
+    CASE("B12 发布目标时发生 EEXIST：保留已公开的源链，只撤回新引用");
+    mfs_link_fixture();
+    g_late_target = "/w/b";
+    CHECK_EQ_I(l2s_rt_link("/w/a", "/w/b"), -EEXIST);
+    CHECK(mfs_has_content("/w/b", "late target"));
+    CHECK(mfs_has_content("/w/a", MFS_PAYLOAD));
+    CHECK(mfs_find(MFS_MID) != NULL);
+    CHECK(mfs_find(MFS_FINAL) != NULL);
+    mfs_check_count("1");
+    CHECK_EQ_I(l2s_rt_unlink("/w/a"), 0);
+    CHECK(mfs_has_content("/w/b", "late target"));
+    CHECK(mfs_find(MFS_MID) == NULL && mfs_find(MFS_FINAL) == NULL);
+    CHECK(small_find(MFS_CNT) == NULL);
+}
+
+/* B13-B15：只在私有内存 FS 中切换操作，不依赖线程调度或定时等待。 */
+static ino_t mfs_inode(const char *path)
+{
+    const mfs_ent *e = mfs_find(path);
+
+    return e != NULL ? e->ino : 0;
+}
+
+static void mfs_check_payload(const char *path, const char *text, ino_t ino)
+{
+    const mfs_ent *e = mfs_follow(path);
+
+    CHECK(e != NULL && e->ino == ino);
+    CHECK(e != NULL && strcmp(e->target, text) == 0);
+}
+
+static void mfs_check_new_count_two(const char *path)
+{
+    const mfs_small *e = small_find(path);
+
+    CHECK(e != NULL && e->len == 1 && e->data[0] == '2');
+}
+
+static int g_publish_b_calls;
+static ino_t g_publish_mid_ino, g_winner_b_ino;
+
+static int mfs_compete_on_publish(const char *target, const char *path)
+{
+    if (strcmp(path, "/w/b") == 0 && ++g_publish_b_calls == 1) {
+        /* 外层已发布 a，尚未发布 b。内层在同一代上完成真正的加链。 */
+        CHECK(mfs_find("/w/b") == NULL);
+        CHECK(mfs_has_content("/w/a", MFS_PAYLOAD));
+        g_publish_mid_ino = mfs_inode(MFS_MID);
+        mfs_check_count("2");      /* a + 外层预留 */
+        CHECK_EQ_I(l2s_rt_link("/w/a", "/w/b"), 0);
+        g_winner_b_ino = mfs_inode("/w/b");
+        CHECK(g_winner_b_ino != 0);
+        mfs_check_count("3");      /* a + 内层 b + 外层预留 */
+    }
+    /* 内层不会再次进入上述分支；外层在这里得到真实 mock EEXIST。 */
+    return mfs_symlink(target, path);
+}
+
+static void t_same_name_link_publish(void)
+{
+    l2s_config cfg = cfg_beside();
+    l2s_rt_ops ops = MFS_OPS;
+    ino_t data_ino;
+
+    CASE("B13 两次 link(a,b) 重叠：EEXIST 只撤回输家的一份预留");
+    mfs_link_fixture();
+    data_ino = mfs_inode("/w/a");
+    g_publish_b_calls = 0;
+    g_publish_mid_ino = 0;
+    g_winner_b_ino = 0;
+    ops.symlink = mfs_compete_on_publish;
+    CHECK_EQ_I(l2s_rt_init(&ops, &cfg), 0);
+
+    CHECK_EQ_I(l2s_rt_link("/w/a", "/w/b"), -EEXIST);
+    CHECK_EQ_I(g_publish_b_calls, 2);
+    CHECK_EQ_I(mfs_inode("/w/b"), g_winner_b_ino);
+    CHECK_EQ_I(mfs_inode(MFS_MID), g_publish_mid_ino);
+    mfs_check_payload("/w/a", MFS_PAYLOAD, data_ino);
+    mfs_check_payload("/w/b", MFS_PAYLOAD, data_ino);
+    mfs_check_payload(MFS_MID, MFS_PAYLOAD, data_ino);
+    CHECK_EQ_I(mfs_inode(MFS_FINAL), data_ino);
+    mfs_check_count("2");
+    CHECK_EQ_I(g_mfs_n, 4);  /* a、b、mid、final：没有多余代 */
+    CHECK_EQ_I(g_small_n, 1);
+
+    CHECK_EQ_I(l2s_rt_unlink("/w/a"), 0);
+    mfs_check_payload("/w/b", MFS_PAYLOAD, data_ino);
+    mfs_check_count("1");
+    CHECK_EQ_I(l2s_rt_unlink("/w/b"), 0);
+    CHECK_EQ_I(g_mfs_n, 0);
+    CHECK_EQ_I(g_small_n, 0);
+    l2s_rt_shutdown();
+}
+
+static int g_relink_b_unlink_calls;
+static ino_t g_relinked_b_ino;
+
+static int mfs_relink_after_guest_unlink(const char *path)
+{
+    int rc = mfs_unlink(path);
+
+    if (strcmp(path, "/w/b") == 0 && ++g_relink_b_unlink_calls == 1 && rc == 0) {
+        /* b 已删但还未记账，先同名重建；不在计数锁内重入。 */
+        CHECK(mfs_find("/w/b") == NULL);
+        mfs_check_count("2");
+        CHECK_EQ_I(l2s_rt_link("/w/a", "/w/b"), 0);
+        g_relinked_b_ino = mfs_inode("/w/b");
+        mfs_check_count("3");
+        g_fail_on = FAIL_WRITE_SMALL;  /* 只让外层随后尝试的减计数失败。 */
+    }
+    return rc;
+}
+
+static void t_same_name_relink_at_unlink_failure(void)
+{
+    l2s_config cfg = cfg_beside();
+    l2s_rt_ops ops = MFS_OPS;
+    ino_t old_b, mid_ino, data_ino;
+    int writes;
+
+    CASE("B14 unlink(b) 记账失败时同名重建：不删除新 b 或共享数据");
+    mfs_bind_pair();
+    old_b = mfs_inode("/w/b");
+    mid_ino = mfs_inode(MFS_MID);
+    data_ino = mfs_inode(MFS_FINAL);
+    writes = g_write_small_calls;
+    g_relink_b_unlink_calls = 0;
+    g_relinked_b_ino = 0;
+    ops.unlink = mfs_relink_after_guest_unlink;
+    CHECK_EQ_I(l2s_rt_init(&ops, &cfg), 0);
+
+    CHECK_EQ_I(l2s_rt_unlink("/w/b"), 0);
+    CHECK_EQ_I(g_relink_b_unlink_calls, 1);
+    CHECK_EQ_I(g_write_small_calls, writes + 2);  /* 重建一次，失败的减计数一次。 */
+    CHECK(g_relinked_b_ino != 0 && g_relinked_b_ino != old_b);
+    CHECK_EQ_I(mfs_inode("/w/b"), g_relinked_b_ino);
+    CHECK_EQ_I(mfs_inode(MFS_MID), mid_ino);
+    CHECK_EQ_I(mfs_inode(MFS_FINAL), data_ino);
+    mfs_check_payload("/w/a", MFS_PAYLOAD, data_ino);
+    mfs_check_payload("/w/b", MFS_PAYLOAD, data_ino);
+    mfs_check_count("3");  /* +1 已提交，-1 失败；保守留账，不声称账已修复。 */
+    CHECK_EQ_I(l2s_rt_get_stats()->unlink_free, 0);
+    l2s_rt_shutdown();
+}
+
+/* B16-B17 use fork + pipes to force real filesystem interleavings. A PASS here
+ * means the current unprotected window was reproduced, not that it is a supported
+ * concurrency contract. This witness is deliberately separate from mock B13-B15. */
+static int mp_io_full(int fd, void *buf, size_t len, int writing)
+{
+    size_t used = 0;
+
+    while (used < len) {
+        ssize_t n = writing ? write(fd, (char *)buf + used, len - used)
+                            : read(fd, (char *)buf + used, len - used);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return -1;
+        used += (size_t)n;
+    }
+    return 0;
+}
+
+typedef struct {
+    int prepare_rc;
+    char mid[PATH_MAX];
+    char final[PATH_MAX];
+} mp_rename_prepare;
+
+static int mp_make_pipes(int to_parent[2], int to_child[2])
+{
+    if (pipe(to_parent) != 0)
+        return -1;
+    if (pipe(to_child) != 0) {
+        close(to_parent[0]);
+        close(to_parent[1]);
+        return -1;
+    }
+    return 0;
+}
+
+typedef struct {
+    int rename_rc;
+    int commit_rc;
+} mp_rename_result;
+
+static void t_mp_stale_rename_snapshot(void)
+{
+    l2s_config cfg = cfg_beside();
+    char a[PATH_MAX], b[PATH_MAX], replacement[PATH_MAX], other[PATH_MAX];
+    char old_mid[PATH_MAX], old_final[PATH_MAX], new_mid[PATH_MAX], new_final[PATH_MAX];
+    char new_cnt[PATH_MAX];
+    char buf[128];
+    int to_parent[2], to_child[2], got_prepare, got_result, status;
+    char go = 'G';
+    pid_t pid;
+    mp_rename_prepare prepared;
+    mp_rename_result result;
+
+    CASE("B16 real FS 多进程：prepare 后同名代换，旧代 commit 使原链接悬空（限制见证）");
+    sandbox_make("mp-rn");
+    require_l2s_init(&REAL_OPS, &cfg);
+    sp(a, sizeof(a), "a");
+    sp(b, sizeof(b), "b");
+    sp(replacement, sizeof(replacement), "replacement");
+    sp(other, sizeof(other), "other");
+    write_file(a, "old-generation");
+    write_file(replacement, "rename-payload");
+    write_file(other, "new-generation");
+    CHECK_EQ_I(l2s_rt_link(a, b), 0);
+    CHECK_EQ_I(l2s_make_paths_ex(&cfg, a, 1, 2, NULL, old_mid, old_final), L2S_OK);
+
+    if (mp_make_pipes(to_parent, to_child) != 0) {
+        CHECK(0);
+        l2s_rt_shutdown();
+        sandbox_drop();
+        return;
+    }
+    pid = fork();
+    if (pid == 0) {
+        mp_rename_prepare child_prepare;
+        mp_rename_result child_result = { -1, -1 };
+        char child_go;
+
+        close(to_parent[0]);
+        close(to_child[1]);
+        memset(&child_prepare, 0, sizeof(child_prepare));
+        child_prepare.prepare_rc = l2s_rt_rename_replace_prepare(
+            replacement, b, child_prepare.mid, sizeof(child_prepare.mid),
+            child_prepare.final, sizeof(child_prepare.final));
+        if (mp_io_full(to_parent[1], &child_prepare, sizeof(child_prepare), 1) != 0)
+            _exit(20);
+        if (mp_io_full(to_child[0], &child_go, sizeof(child_go), 0) != 0 || child_go != 'G')
+            _exit(21);
+        if (child_prepare.prepare_rc == 1) {
+            child_result.rename_rc = rename(replacement, b);
+            if (child_result.rename_rc == 0)
+                child_result.commit_rc = l2s_rt_rename_replace_commit(
+                    child_prepare.mid, child_prepare.final);
+        }
+        if (mp_io_full(to_parent[1], &child_result, sizeof(child_result), 1) != 0)
+            _exit(22);
+        close(to_parent[1]);
+        close(to_child[0]);
+        _exit(0);
+    }
+    if (pid < 0) {
+        CHECK(0);
+        close(to_parent[0]); close(to_parent[1]);
+        close(to_child[0]); close(to_child[1]);
+        l2s_rt_shutdown();
+        sandbox_drop();
+        return;
+    }
+    close(to_parent[1]);
+    close(to_child[0]);
+    memset(&prepared, 0, sizeof(prepared));
+    memset(&result, 0, sizeof(result));
+    got_prepare = mp_io_full(to_parent[0], &prepared, sizeof(prepared), 0);
+    CHECK_EQ_I(got_prepare, 0);
+    if (got_prepare != 0) {
+        close(to_child[1]);
+        close(to_parent[0]);
+        (void)waitpid(pid, &status, 0);
+        l2s_rt_shutdown();
+        sandbox_drop();
+        return;
+    }
+    CHECK_EQ_I(prepared.prepare_rc, 1);
+    if (prepared.prepare_rc == 1) {
+        CHECK(strcmp(prepared.mid, old_mid) == 0);
+        CHECK(strcmp(prepared.final, old_final) == 0);
+        CHECK_EQ_I(l2s_rt_unlink(b), 0);             /* old b disappears */
+        CHECK_EQ_I(l2s_rt_link(other, b), 0);        /* b is a different generation */
+    }
+    CHECK_EQ_I(mp_io_full(to_child[1], &go, sizeof(go), 1), 0);
+    got_result = mp_io_full(to_parent[0], &result, sizeof(result), 0);
+    CHECK_EQ_I(got_result, 0);
+    close(to_parent[0]);
+    close(to_child[1]);
+    CHECK_EQ_I(waitpid(pid, &status, 0), pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    if (got_result == 0) {
+        CHECK_EQ_I(result.rename_rc, 0);
+        CHECK_EQ_I(result.commit_rc, 0);
+    }
+
+    if (prepared.prepare_rc == 1 && got_result == 0 &&
+        result.rename_rc == 0 && result.commit_rc == 0) {
+        CHECK_EQ_I(l2s_make_paths_ex(&cfg, other, 1, 2, NULL, new_mid, new_final), L2S_OK);
+        read_file(a, buf, sizeof(buf));
+        CHECK(buf[0] == '\0');                         /* stale commit reaped a's old data */
+        CHECK(lstat(old_mid, &(struct stat){0}) != 0 && errno == ENOENT);
+        CHECK(lstat(old_final, &(struct stat){0}) != 0 && errno == ENOENT);
+        read_file(b, buf, sizeof(buf));
+        CHECK(strcmp(buf, "rename-payload") == 0);
+        read_file(other, buf, sizeof(buf));
+        CHECK(strcmp(buf, "new-generation") == 0);
+        CHECK_EQ_I(l2s_refcount_path(new_final, new_cnt, sizeof(new_cnt)), L2S_OK);
+        read_file(new_cnt, buf, sizeof(buf));
+        CHECK(strcmp(buf, "2") == 0);                 /* only 'other' remains: stale overcount */
+    }
+    l2s_rt_shutdown();
+    sandbox_drop();
+}
+
+static int mp_gate_enabled;
+static int mp_gate_notify_fd = -1;
+static int mp_gate_resume_fd = -1;
+static char mp_gate_path[PATH_MAX];
+
+static int mp_gate_unlink(const char *path)
+{
+    if (mp_gate_enabled && strcmp(path, mp_gate_path) == 0) {
+        char reached = 'P', resume;
+        mp_gate_enabled = 0;
+        if (mp_io_full(mp_gate_notify_fd, &reached, sizeof(reached), 1) != 0 ||
+            mp_io_full(mp_gate_resume_fd, &resume, sizeof(resume), 0) != 0 ||
+            resume != 'G') {
+            errno = EIO;
+            return -1;
+        }
+    }
+    return unlink(path);
+}
+
+static void t_mp_stale_unlink_snapshot(void)
+{
+    l2s_config cfg = cfg_beside();
+    l2s_rt_ops ops = REAL_OPS;
+    char a[PATH_MAX], b[PATH_MAX], other[PATH_MAX];
+    char old_mid[PATH_MAX], old_final[PATH_MAX], new_mid[PATH_MAX], new_final[PATH_MAX];
+    char new_cnt[PATH_MAX];
+    char buf[128];
+    int to_parent[2], to_child[2], got_ready, got_result, status, child_rc = -1;
+    char resume = 'G', ready = 0;
+    pid_t pid;
+
+    CASE("B17 real FS 多进程：unlink 探测后同名代换，旧快照删除新代名字（限制见证）");
+    sandbox_make("mp-ul");
+    sp(a, sizeof(a), "a");
+    sp(b, sizeof(b), "b");
+    sp(other, sizeof(other), "other");
+    write_file(a, "old-generation");
+    write_file(other, "new-generation");
+    CHECK_EQ_I(l2s_rt_init(&REAL_OPS, &cfg), 0);
+    CHECK_EQ_I(l2s_rt_link(a, b), 0);
+    CHECK_EQ_I(l2s_make_paths_ex(&cfg, a, 1, 2, NULL, old_mid, old_final), L2S_OK);
+    ops.unlink = mp_gate_unlink;
+    mp_gate_enabled = 0;
+    CHECK_EQ_I(l2s_rt_init(&ops, &cfg), 0);
+    if (mp_make_pipes(to_parent, to_child) != 0) {
+        CHECK(0);
+        l2s_rt_shutdown();
+        sandbox_drop();
+        return;
+    }
+    pid = fork();
+    if (pid == 0) {
+        int child_rc;
+        close(to_parent[0]);
+        close(to_child[1]);
+        mp_gate_enabled = 1;
+        mp_gate_notify_fd = to_parent[1];
+        mp_gate_resume_fd = to_child[0];
+        snprintf(mp_gate_path, sizeof(mp_gate_path), "%s", b);
+        child_rc = l2s_rt_unlink(b); /* pauses after probe_final, immediately before unlink(b) */
+        if (mp_io_full(to_parent[1], &child_rc, sizeof(child_rc), 1) != 0)
+            _exit(30);
+        close(to_parent[1]);
+        close(to_child[0]);
+        _exit(0);
+    }
+    if (pid < 0) {
+        CHECK(0);
+        close(to_parent[0]); close(to_parent[1]);
+        close(to_child[0]); close(to_child[1]);
+        l2s_rt_shutdown();
+        sandbox_drop();
+        return;
+    }
+    close(to_parent[1]);
+    close(to_child[0]);
+    got_ready = mp_io_full(to_parent[0], &ready, sizeof(ready), 0);
+    CHECK_EQ_I(got_ready, 0);
+    if (got_ready != 0 || ready != 'P') {
+        close(to_child[1]); close(to_parent[0]);
+        (void)waitpid(pid, &status, 0);
+        l2s_rt_shutdown();
+        sandbox_drop();
+        return;
+    }
+
+    CHECK_EQ_I(l2s_rt_unlink(b), 0);                 /* parent removes old b */
+    CHECK_EQ_I(l2s_rt_link(other, b), 0);            /* then installs a new generation at b */
+    CHECK_EQ_I(mp_io_full(to_child[1], &resume, sizeof(resume), 1), 0);
+    got_result = mp_io_full(to_parent[0], &child_rc, sizeof(child_rc), 0);
+    CHECK_EQ_I(got_result, 0);
+    close(to_parent[0]);
+    close(to_child[1]);
+    CHECK_EQ_I(waitpid(pid, &status, 0), pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    if (got_result == 0)
+        CHECK_EQ_I(child_rc, 0);
+
+    if (got_result == 0 && child_rc == 0) {
+        CHECK_EQ_I(l2s_make_paths_ex(&cfg, other, 1, 2, NULL, new_mid, new_final), L2S_OK);
+        CHECK(lstat(b, &(struct stat){0}) != 0 && errno == ENOENT); /* stale unlink deleted new b */
+        read_file(a, buf, sizeof(buf));
+        CHECK(buf[0] == '\0');                         /* stale old-generation cleanup broke a */
+        CHECK(lstat(old_mid, &(struct stat){0}) != 0 && errno == ENOENT);
+        CHECK(lstat(old_final, &(struct stat){0}) != 0 && errno == ENOENT);
+        read_file(other, buf, sizeof(buf));
+        CHECK(strcmp(buf, "new-generation") == 0);
+        CHECK_EQ_I(l2s_refcount_path(new_final, new_cnt, sizeof(new_cnt)), L2S_OK);
+        read_file(new_cnt, buf, sizeof(buf));
+        CHECK(strcmp(buf, "2") == 0);                 /* only 'other' remains: stale overcount */
+    }
+    l2s_rt_shutdown();
+    sandbox_drop();
+}
+
+/* Existing known window: first link's final source probe/move pair is likewise
+ * not a compare-and-rename. B16-B17 provide deterministic real-FS witnesses for
+ * replacement and unlink; they do not establish support for external writers,
+ * crash consistency, or multi-path atomicity. */
+static void t_same_name_link_at_rename_replace(void)
+{
+    const char replacement[] = "replacement payload";
+    const char new_mid[] = "/w/.l2s.b0001";
+    const char new_final[] = "/w/.l2s.b0001.0002";
+    const char new_cnt[] = "/w/.l2s.b0001.0002.cnt";
+    char mid[PATH_MAX] = "", final[PATH_MAX] = "";
+    ino_t old_b, mid_ino, data_ino, new_ino, new_mid_ino;
+    mfs_ent *e;
+    int rc;
+
+    CASE("B15 rename 覆盖 b：同名 link 前后观察不同对象，commit 只减旧代");
+    mfs_bind_pair();
+    old_b = mfs_inode("/w/b");
+    mid_ino = mfs_inode(MFS_MID);
+    data_ino = mfs_inode(MFS_FINAL);
+    e = mfs_add("/w/replacement");
+    CHECK(e != NULL);
+    if (e == NULL)
+        return;
+    new_ino = e->ino;
+    memcpy(e->target, replacement, sizeof(replacement));
+
+    rc = l2s_rt_rename_replace_prepare("/w/replacement", "/w/b",
+                                       mid, sizeof(mid), final, sizeof(final));
+    CHECK_EQ_I(rc, 1);
+    if (rc != 1)
+        return;
+    CHECK(strcmp(mid, MFS_MID) == 0);
+    CHECK(strcmp(final, MFS_FINAL) == 0);
+    CHECK_EQ_I(l2s_rt_link("/w/a", "/w/b"), -EEXIST);
+    CHECK_EQ_I(mfs_inode("/w/b"), old_b);
+    mfs_check_payload("/w/b", MFS_PAYLOAD, data_ino);
+    mfs_check_payload("/w/replacement", replacement, new_ino);
+    mfs_check_count("2");
+
+    rc = mfs_rename("/w/replacement", "/w/b");
+    CHECK_EQ_I(rc, 0);
+    if (rc != 0)
+        return;  /* 调用方只在实际 rename 成功后 commit。 */
+    CHECK(mfs_find("/w/replacement") == NULL);
+    CHECK_EQ_I(mfs_inode("/w/b"), new_ino);
+    mfs_check_payload("/w/b", replacement, new_ino);
+    /* b 已是新对象而旧代还等着记账；从 b 再建链必须走新代。 */
+    CHECK_EQ_I(l2s_rt_link("/w/b", "/w/c"), 0);
+    new_mid_ino = mfs_inode(new_mid);
+    CHECK(new_mid_ino != 0 && new_mid_ino != mid_ino);
+    mfs_check_count("2");
+    mfs_check_new_count_two(new_cnt);
+    CHECK_EQ_I(mfs_inode(new_final), new_ino);
+
+    CHECK_EQ_I(l2s_rt_rename_replace_commit(mid, final), 0);
+    mfs_check_count("1");
+    mfs_check_new_count_two(new_cnt);
+    CHECK_EQ_I(mfs_inode(MFS_MID), mid_ino);
+    CHECK_EQ_I(mfs_inode(MFS_FINAL), data_ino);
+    CHECK_EQ_I(mfs_inode(new_mid), new_mid_ino);
+    CHECK_EQ_I(mfs_inode(new_final), new_ino);
+    mfs_check_payload("/w/a", MFS_PAYLOAD, data_ino);
+    mfs_check_payload("/w/b", replacement, new_ino);
+    mfs_check_payload("/w/c", replacement, new_ino);
+
+    CHECK_EQ_I(l2s_rt_unlink("/w/a"), 0);
+    CHECK(mfs_find(MFS_MID) == NULL && mfs_find(MFS_FINAL) == NULL);
+    CHECK(small_find(MFS_CNT) == NULL);
+    mfs_check_new_count_two(new_cnt);
+    mfs_check_payload("/w/c", replacement, new_ino);
+    CHECK_EQ_I(l2s_rt_unlink("/w/b"), 0);
+    CHECK_EQ_I(l2s_rt_unlink("/w/c"), 0);
+    CHECK_EQ_I(g_mfs_n, 0);
+    CHECK_EQ_I(g_small_n, 0);
 }
 
 static void t_mock_entrypoint_contract(void)
@@ -1336,7 +2364,48 @@ static void t_mock_entrypoint_contract(void)
     }
     mfs_reset();
     cfg.l2s_dir = NULL; cfg.scheme = L2S_SCHEME_PROOT;
-    CHECK_EQ_I(l2s_rt_init(&MFS_OPS, &cfg), 0);
+    l2s_rt_ops invalid[] = { MFS_OPS, MFS_OPS, MFS_OPS, MFS_OPS, MFS_OPS, MFS_OPS, MFS_OPS };
+    invalid[0].lstat = NULL;
+    invalid[1].symlink = NULL;
+    invalid[2].rename = NULL;
+    invalid[3].unlink = NULL;
+    invalid[4].readlink = NULL;
+    invalid[5].read_small = NULL;
+    invalid[6].write_small = NULL;
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        char old[32], newp[32];
+        l2s_config other = cfg;
+        other.l2s_dir = "/other";
+        l2s_rt_shutdown();
+        mfs_reset();
+        CHECK_EQ_I(l2s_rt_init(&invalid[i], &other), -EINVAL);
+        CHECK(!l2s_rt_enabled());
+        require_l2s_init(&MFS_OPS, &cfg);
+        CHECK_EQ_I(l2s_rt_init(&invalid[i], &other), -EINVAL);
+        CHECK(l2s_rt_enabled());
+        snprintf(old, sizeof(old), "/w/old%u", (unsigned)i);
+        snprintf(newp, sizeof(newp), "/w/new%u", (unsigned)i);
+        mfs_add(old);
+        CHECK_EQ_I(l2s_rt_link(old, newp), 0);
+        CHECK_EQ_I(mfs_lstat(newp, &st), 0);
+        l2s_rt_patch_stat(&st, newp);
+        CHECK_EQ_I(st.st_nlink, 2);
+        CHECK(!S_ISLNK(st.st_mode));
+        char target[PATH_MAX];
+        ssize_t n = mfs_readlink(newp, target, sizeof(target));
+        CHECK(n > 0 && (size_t)n < sizeof(target));
+        if (n > 0 && (size_t)n < sizeof(target)) {
+            target[n] = '\0';
+            CHECK(strstr(target, "/other/") == NULL);
+        }
+    }
+    l2s_rt_shutdown();
+    mfs_reset();
+    l2s_rt_ops incomplete = MFS_OPS;
+    incomplete.access = NULL;
+    incomplete.update_small = NULL;
+    CHECK_EQ_I(l2s_rt_init(&incomplete, &cfg), 0);
+    CHECK_EQ_I(l2s_rt_init(NULL, &cfg), -EINVAL);
     mfs_add("/w/statx");
     CHECK_EQ_I(l2s_rt_link("/w/statx", "/w/statx2"), 0);
     CHECK_EQ_I(mfs_lstat("/w/statx", &st), 0);
@@ -1351,17 +2420,44 @@ static void t_mock_entrypoint_contract(void)
 /* main                                                                */
 /* ================================================================== */
 
+static void run_mock_failures(void)
+{
+    t_fail_rename();
+    t_rollback_symlink();
+    t_broken_chain();
+    t_nlink_overflow();
+    t_first_count_write_failed();
+    t_unlink_guest_failed();
+    t_unlink_count_update_failed();
+    t_unlink_mid_cleanup_failed();
+    t_unlink_final_already_missing();
+    t_first_link_skips_orphans();
+    t_first_link_existing_target();
+    t_first_link_late_target();
+    t_same_name_link_publish();
+    t_same_name_relink_at_unlink_failure();
+    t_same_name_link_at_rename_replace();
+}
+
 int main(void)
 {
-    if (getenv("L2S_MOCK_ONLY") != NULL) {
-        t_mock_entrypoint_contract();
-        t_fail_rename();
-        t_rollback_symlink();
-        t_broken_chain();
-        t_nlink_overflow();
+    if (getenv("L2S_MP_ONLY") != NULL) {
+        printf("l2s real-filesystem multiprocess window witnesses\n");
+        t_mp_stale_rename_snapshot();
+        t_mp_stale_unlink_snapshot();
         printf("cases:  %d  (%d failed)\n", g_cases, g_failed);
         printf("checks: %d  (%d failed)\n", g_checks, g_failed);
         printf("RESULT: %s\n", g_failed == 0 ? "PASS" : "FAIL");
+        return g_failed == 0 ? 0 : 1;
+    }
+    if (getenv("L2S_MOCK_ONLY") != NULL) {
+        t_mock_entrypoint_contract();
+        run_mock_failures();
+        printf("cases:  %d  (%d failed)\n", g_cases, g_failed);
+        printf("checks: %d  (%d failed)\n", g_checks, g_failed);
+        printf("RESULT: %s\n", g_failed == 0 ? "PASS" : "FAIL");
+        if (g_failed == 0)
+            puts("L2S_MOCK_SUITE_PASS");
         return g_failed == 0 ? 0 : 1;
     }
     printf("l2s 运行时层测试\n");
@@ -1380,19 +2476,21 @@ int main(void)
     t_dents64_buffer();
     t_central_dir();
     t_link_from_fake();
+    t_relative_aliases();
+    t_invalid_mid_target();
+    t_destination_probe_failure();
     t_dir_refused();
     t_passthru();
     t_disabled();
 
     printf("\n[B] 故障注入\n");
-    t_fail_rename();
-    t_rollback_symlink();
-    t_broken_chain();
-    t_nlink_overflow();
+    run_mock_failures();
 
     printf("\n----------------------------------------\n");
     printf("cases:  %d  (%d failed)\n", g_cases, g_failed);
     printf("checks: %d  (%d failed)\n", g_checks, g_failed);
     printf("RESULT: %s\n", g_failed == 0 ? "PASS" : "FAIL");
+    if (g_failed == 0)
+        puts("L2S_FULL_SUITE_PASS");
     return g_failed == 0 ? 0 : 1;
 }

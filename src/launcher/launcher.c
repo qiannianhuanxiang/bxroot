@@ -44,6 +44,7 @@
  */
 #include "../ldr/early_sigsys.h"
 #include "../host/host-world.h"
+#include "../bind-limits.h"
 /* Older standalone launcher tests may omit the optional backend. */
 #pragma weak bx_host_world_enabled
 #pragma weak bx_host_world_guest_path
@@ -59,9 +60,6 @@
 #define BXROOT_VERSION "0.2.5"
 #endif
 
-/* DSHA stable layout needs 31-32 binds before trial overrides. Keep both
- * launcher and runtime at 64; overflow must fail, never drop a mapping. */
-#define MAX_BINDS 64
 /* Full NAME=VALUE plus NUL: fits proc.c forced-entry budget (16416 bytes),
  * passthrough budget (128 KiB), and Linux per-string exec limit. */
 #define MAX_BIND_ENV (16u * 1024u)
@@ -2070,6 +2068,9 @@ int main(int argc, char **argv) {
         setenv("BXROOT_TMP_DIR", "/tmp", 1);
     setenv("BXROOT_GUEST_EXE", cfg.guest_exe, 1);
     setenv("BXROOT_WORKDIR", cfg.workdir, 1);
+    /* An explicit launcher invocation starts a fresh guest, even when the
+     * caller was already inside another guest. Apply this invocation's -w. */
+    unsetenv("BXROOT_WORKDIR_DONE");
 
     /*
      * ★ $PWD 必须与 guest 视角的 workdir 一致（上游 #64，v4.0.1 解法）★
@@ -2256,16 +2257,8 @@ int main(int argc, char **argv) {
     /*
      * 设置 bind mount 环境变量。
      *
-     * 【为什么不用固定 64 KiB + strcat】
-     * 曾经写成 `malloc(65536)` 然后无界 strcat —— 而 `-b` 只校验了
-     * **条数**（最多 16），不校验**每条的路径长度**。16 条各 3 KB 的
-     * 路径就是 96 KB，直接堆溢出：
-     *     带 _FORTIFY_SOURCE 的构建 → "buffer overflow detected" + abort
-     *     不带 FORTIFY 的构建     → 静默越界写（更危险）
-     * 触发条件只是"bind 数量合法、路径较长"，不需要恶意构造。
-     *
-     * 【修法】先精确算出所需长度再分配。
-     * 同时把 max_binds 的上限也用上，避免长度计算本身溢出。
+     * 条数上限并不约束路径总长度。先精确计算所需长度并检查
+     * MAX_BIND_ENV 字节预算，再按需分配。
      */
     if (cfg.bind_count > 0) {
         size_t need = 1;                    /* 结尾 NUL */

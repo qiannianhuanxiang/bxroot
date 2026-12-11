@@ -165,7 +165,7 @@ int bx_session_add_bind(bx_session *s, const char *host, const char *guest, unsi
 {
     char h[BX_SESSION_PATH], g[BX_SESSION_PATH]; char *hp, *gp;
     if (!host || !guest || host[0] != '/' || guest[0] != '/' || ro > 1) { errno = EINVAL; return -1; }
-    if (s->nb >= BX_SESSION_MAX_BINDS) { errno = E2BIG; return -1; }
+    if (s->nb >= MAX_BINDS) { errno = E2BIG; return -1; }
     if (copy_path(h, sizeof(h), host) || copy_path(g, sizeof(g), guest)) return -1;
     { size_t n = strlen(h); while (n > 1 && h[n-1] == '/') h[--n] = 0;
       n = strlen(g); while (n > 1 && g[n-1] == '/') g[--n] = 0; }
@@ -328,9 +328,30 @@ static uint32_t get32(const unsigned char *p) { return p[0]|((uint32_t)p[1]<<8)|
 int bx_session_create_fd(const bx_session *s)
 {
     size_t len=24,i,pos=24; unsigned char *buf; int fd=-1, ro=-1, e; char path[64];
-    for(i=0;i<s->nkv;i++) len+=16+strlen(s->kv[i].name)+strlen(s->kv[i].value)+2;
-    for(i=0;i<s->nb;i++) len+=16+strlen(s->binds[i].host)+strlen(s->binds[i].guest)+2;
-    if(len>BX_SESSION_MAX_BYTES) { errno=E2BIG; return -1; }
+    if (!s) { errno=EINVAL; return -1; }
+    /* The struct is public: reject forged counters before indexing its arrays. */
+    if (s->nkv > BX_SESSION_MAX_KV || s->nb > MAX_BINDS) { errno=E2BIG; return -1; }
+    for(i=0;i<s->nkv;i++) {
+        size_t la,lb,remaining;
+        if (!s->kv[i].name || !s->kv[i].value) { errno=EINVAL; return -1; }
+        la=strlen(s->kv[i].name); lb=strlen(s->kv[i].value);
+        remaining=BX_SESSION_MAX_BYTES-len;
+        /* 16-byte record header and two NUL bytes; subtract before adding. */
+        if (remaining<18 || la>remaining-18) { errno=E2BIG; return -1; }
+        remaining-=18+la;
+        if (lb>remaining) { errno=E2BIG; return -1; }
+        len+=18+la+lb;
+    }
+    for(i=0;i<s->nb;i++) {
+        size_t la,lb,remaining;
+        if (!s->binds[i].host || !s->binds[i].guest) { errno=EINVAL; return -1; }
+        la=strlen(s->binds[i].host); lb=strlen(s->binds[i].guest);
+        remaining=BX_SESSION_MAX_BYTES-len;
+        if (remaining<18 || la>remaining-18) { errno=E2BIG; return -1; }
+        remaining-=18+la;
+        if (lb>remaining) { errno=E2BIG; return -1; }
+        len+=18+la+lb;
+    }
     buf=calloc(1,len); if(!buf) return -1;
     memcpy(buf,"BXSESS3\0",8); put32(buf+8,1); put32(buf+12,(uint32_t)len);
     put32(buf+16,(uint32_t)s->nkv); put32(buf+20,(uint32_t)s->nb);
@@ -380,7 +401,7 @@ int bx_session_read(int fd,bx_session *s)
     bx_session_init(&tmp);
     if(pread_all(fd,header,24,0)) return -1;
     len=get32(header+12);nk=get32(header+16);nb=get32(header+20);
-    if(memcmp(header,"BXSESS3\0",8) || get32(header+8)!=1 || len<24 || len>BX_SESSION_MAX_BYTES || nk>BX_SESSION_MAX_KV || nb>BX_SESSION_MAX_BINDS) {errno=EPROTO;return -1;}
+    if(memcmp(header,"BXSESS3\0",8) || get32(header+8)!=1 || len<24 || len>BX_SESSION_MAX_BYTES || nk>BX_SESSION_MAX_KV || nb>MAX_BINDS) {errno=EPROTO;return -1;}
     b=malloc(len);if(!b)return -1;
     if(pread_all(fd,b,len,0))goto fail;
     for(i=0;i<(size_t)nk+nb;i++) {

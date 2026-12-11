@@ -48,7 +48,9 @@ for i in 1 2 3 4; do
         -DFAKEROOT_PURE_LOGIC -DPX_PURE_LOGIC=0 \
         -Wl,--allow-multiple-definition \
         -o "$OUT" "$ROOT/test/probe_proc_fd.c" \
-        "$ROOT/src/l2s/l2s.c" "$ROOT/src/l2s/l2s-runtime.c" \
+        "$ROOT/src/l2s/l2s.c" "$ROOT/src/l2s/l2s-runtime.c" "$ROOT/src/l2s/l2s-count.c" \
+        "$ROOT/src/l2s/l2s-transaction.c" \
+        "$ROOT/src/host/session.c" \
         "$ROOT/src/runtime/fakeroot.c" "$ROOT/src/runtime/crash.c" \
         "$ROOT/src/runtime/sigsys.c" "$ROOT/src/runtime/syscall_guard.c" \
         "$ROOT/src/runtime/livepatch.c" "$ROOT/src/proc/proc.c" \
@@ -74,7 +76,11 @@ if [ "$COMPILED" -ne 1 ] || [ ! -x "$OUT" ]; then
     exit 1
 fi
 
-# Runtime execution is mandatory: compile-only is never reported as PASS.
+# Runtime execution is mandatory for PASS; compile-only is a separate link check.
+if [ "${BXROOT_COMPILE_ONLY:-0}" = 1 ]; then
+    echo "   COMPILE PASS"
+    exit 0
+fi
 BXROOT_NO_AUTORUN=1 "$OUT"
 rc=$?
 if [ "$rc" -eq 0 ]; then
