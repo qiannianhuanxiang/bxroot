@@ -178,6 +178,21 @@
 #define LP_ENV_OFF_PATHRELAY "BXROOT_NO_PATHRELAY"
 
 /*
+ * ★ clone3(435) -> -ENOSYS 兼容开关（Android 11-14 / API 30-34）★
+ * AOSP 直到 Android 15 (API 35) 才将 clone3(435) 加入 SECCOMP_ALLOWLIST_COMMON.TXT。
+ * Android 11-14 的 App Zygote seccomp 对 clone3 触发 SECCOMP_RET_TRAP；
+ * 而 glibc 2.39 的 pthread_create 在调用内部 __clone3(435) 前会先用内联
+ * rt_sigprocmask 屏蔽全部信号（含 SIGSYS），导致内核走 force_sig_seccomp()
+ * 直接以 exit=159 (SIGSYS) 强杀进程、绕过用户态 SIGSYS 处理器。
+ *
+ * 显式设置 BXROOT_PATCH_CLONE3=1 时，扫描器将 mov x8,#435 对应的内联 svc #0
+ * 改写为 MOV_X0_ENOSYS (mov x0, #-38)，使 glibc __clone3 走 __syscall_error
+ * 置 errno=ENOSYS 并安全回退到全版本 Android 白名单放行的 clone(2)。
+ * 未设置（或 =0）时保持原行为不变，对 Android 15+ 零影响。
+ */
+#define LP_ENV_PATCH_CLONE3 "BXROOT_PATCH_CLONE3"
+
+/*
  * 本模块只对 aarch64 有意义：站点表里是 aarch64 的指令编码
  * （0xd4000001 / 0xd2800000），其它架构上这两个偏移对应的字节
  * 完全是别的东西。用编译期常量 + 一条运行期判断实现，好处是
@@ -406,9 +421,26 @@ static size_t         g_nsites;
 #define LP_SCAN_WINDOW 12           /* mov x8 到 svc 之间最多隔几条指令 */
 #define LP_SCAN_MAX_HITS 32         /* 单个号在 libc 里的站点数上限（实测 ≤3） */
 
-/* 需要扫描中和的系统调用号（只放"落在哪都安全"的）。 */
-static const int g_scan_nrs[] = { 99 /* set_robust_list */, 293 /* rseq */ };
-#define NSCAN_NRS (sizeof(g_scan_nrs) / sizeof(g_scan_nrs[0]))
+/* 需要扫描中和的系统调用规则（逐号声明替换指令与启用条件）。 */
+typedef struct {
+    int      nr;
+    uint32_t patch;
+    int      require_clone3_env;
+} lp_scan_rule;
+
+static const lp_scan_rule g_scan_rules[] = {
+    { 99  /* set_robust_list */, MOV_X0_0,      0 },
+    { 293 /* rseq            */, MOV_X0_0,      0 },
+    { 435 /* clone3          */, MOV_X0_ENOSYS, 1 },
+};
+#define NSCAN_RULES (sizeof(g_scan_rules) / sizeof(g_scan_rules[0]))
+
+static int lp_patch_clone3_enabled(void)
+{
+    const char *e = getenv(LP_ENV_PATCH_CLONE3);
+
+    return (e != NULL && atoi(e) != 0) ? 1 : 0;
+}
 
 /* movz x8, #imm16 的编码（rd=x8, hw=0）：0xd2800008 | (imm<<5)。 */
 static uint32_t lp_mov_x8_imm(int nr)
@@ -465,6 +497,7 @@ static int lp_is_scan_barrier(uint32_t ins)
 static int       g_applied;
 static int       g_hits;
 static int       g_scan_hits;
+static int       g_clone3_hits;
 static int       g_form_mismatch;   /* 版本表落点形态不符，已跳过（2026-10-18） */
 static int       g_skip_reason;
 static uintptr_t g_base;
@@ -831,9 +864,10 @@ static int find_main_exec_range(uintptr_t *lo_out, uintptr_t *hi_out)
 }
 
 /*
- * 扫描 [lo,hi) 内的指令，把 g_scan_nrs 里的号对应的内联 svc 中和为
- * `mov x0,#0`。返回改写的站点数。已在 g_sites 版本表里出现过的偏移
- * 会被后续 apply 再校验一次 svc（幂等，patch_one 只认 svc），不会重打。
+ * 扫描 [lo,hi) 内的指令，按 g_scan_rules 把对应内联 svc 中和为规则声明的
+ * 替换指令（99/293 -> mov x0,#0；开启 BXROOT_PATCH_CLONE3=1 时 435 ->
+ * mov x0,#-38/-ENOSYS）。返回改写的站点数。已在 g_sites 版本表里出现过的
+ * 偏移会被后续 apply 再校验一次 svc（幂等，patch_one 只认 svc），不会重打。
  *
  * 形态：mov(z) x8,#nr  →（≤LP_SCAN_WINDOW 条内，中途不得再写 x8/不得分支）→ svc #0
  */
@@ -843,19 +877,22 @@ static int lp_scan_and_patch(uintptr_t lo, uintptr_t hi)
     size_t n = (hi - lo) / 4;
     size_t j;
     int total = 0;
+    int patch_clone3 = lp_patch_clone3_enabled();
     size_t s;
 
     for (j = 0; j < n; j++) {
-        int matched_nr = 0;
+        const lp_scan_rule *matched_rule = NULL;
         size_t t;
 
-        for (t = 0; t < NSCAN_NRS; t++) {
-            if (code[j] == lp_mov_x8_imm(g_scan_nrs[t])) {
-                matched_nr = 1;
+        for (t = 0; t < NSCAN_RULES; t++) {
+            if (g_scan_rules[t].require_clone3_env && !patch_clone3)
+                continue;
+            if (code[j] == lp_mov_x8_imm(g_scan_rules[t].nr)) {
+                matched_rule = &g_scan_rules[t];
                 break;
             }
         }
-        if (!matched_nr)
+        if (matched_rule == NULL)
             continue;
 
         for (s = 1; s <= LP_SCAN_WINDOW && j + s < n; s++) {
@@ -864,8 +901,10 @@ static int lp_scan_and_patch(uintptr_t lo, uintptr_t hi)
             if (ins == SVC_INSN) {
                 uint32_t *p = &code[j + s];
                 if (*p == SVC_INSN) {
-                    *p = MOV_X0_0;
+                    *p = matched_rule->patch;
                     __builtin___clear_cache((char *)p, (char *)p + 4);
+                    if (matched_rule->nr == 435)
+                        g_clone3_hits++;
                     total++;
                     if (total >= LP_SCAN_MAX_HITS)
                         return total;
@@ -1485,8 +1524,8 @@ int bxroot_livepatch_apply(void)
         g_applied = 1;
         if (lp_verbose())
             fprintf(stderr, "[bxroot] livepatch: 已中和 %d 个站点"
-                    "（扫描 %d + 版本表 %d + path-relay %d）\n",
-                    g_hits, g_scan_hits,
+                    "（扫描 %d [clone3 %d] + 版本表 %d + path-relay %d）\n",
+                    g_hits, g_scan_hits, g_clone3_hits,
                     g_hits - g_scan_hits - g_pathrelay_hits,
                     g_pathrelay_hits);
         return 0;
@@ -1507,6 +1546,11 @@ int bxroot_livepatch_hits(void)
 int bxroot_livepatch_scan_hits(void)
 {
     return g_scan_hits;
+}
+
+int bxroot_livepatch_clone3_hits(void)
+{
+    return g_clone3_hits;
 }
 
 /* path-relay 改写的 openat 站点数（诊断/回归判别力用）。 */

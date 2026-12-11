@@ -31,8 +31,9 @@
 int bxroot_livepatch_scan_buffer_for_test(uint32_t *buf, size_t words);
 int bxroot_livepatch_is_scan_barrier_for_test(uint32_t ins);
 
-#define SVC      0xd4000001u
-#define MOV_X0_0 0xd2800000u
+#define SVC           0xd4000001u
+#define MOV_X0_0      0xd2800000u
+#define MOV_X0_ENOSYS 0x928004a0u
 
 static int barrier_checks(void)
 {
@@ -117,15 +118,20 @@ int main(int argc, char **argv)
 
     int n = bxroot_livepatch_scan_buffer_for_test(buf, words);
 
+    const char *c3_env = getenv("BXROOT_PATCH_CLONE3");
+    int c3_on = (c3_env != NULL && atoi(c3_env) != 0);
+
     size_t i;
     int reported = 0;
     for (i = 0; i < words; i++) {
         if (buf[i] != orig[i]) {
-            /* 只应从 svc -> mov x0,#0。断言这一点。 */
+            /* 默认只应从 svc -> mov x0,#0；开启 BXROOT_PATCH_CLONE3=1 时允许 svc -> mov x0,#-38 (-ENOSYS)。 */
             printf("HIT %#lx %#010x->%#010x\n",
                    vaddr + i * 4, orig[i], buf[i]);
-            if (!(orig[i] == SVC && buf[i] == MOV_X0_0)) {
-                printf("BADCHANGE %#lx 非 svc->mov x0,#0\n", vaddr + i * 4);
+            int ok_change = (orig[i] == SVC) &&
+                            (buf[i] == MOV_X0_0 || (c3_on && buf[i] == MOV_X0_ENOSYS));
+            if (!ok_change) {
+                printf("BADCHANGE %#lx 非预期改写\n", vaddr + i * 4);
             }
             reported++;
         }

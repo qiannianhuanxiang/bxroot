@@ -764,6 +764,40 @@ static int raw_passthrough_enabled(void)
  *   - 路径翻译（path_arg_mask 表内各号）与 statx(291) 结果补丁 ——
  *     容器核心功能，不是 Android 策略中和。
  */
+static int g_clone3_init;
+static int g_clone3_enabled;
+
+/*
+ * Android 11-14 (API 30-34) 兼容开关：与 livepatch.c 的 BXROOT_PATCH_CLONE3 对齐。
+ * 同样不调 getenv/stdio，直接扫描 environ 匹配 "BXROOT_PATCH_CLONE3=<non-zero>"。
+ */
+static int clone3_patch_enabled(void)
+{
+    if (!g_clone3_init) {
+        extern char **environ;
+        char **e;
+
+        g_clone3_init = 1;
+        g_clone3_enabled = 0;
+        for (e = environ; e != NULL && *e != NULL; e++) {
+            const char *s = *e;
+            if (strncmp(s, "BXROOT_PATCH_CLONE3=", 20) == 0) {
+                const char *v = s + 20;
+                while (*v == ' ' || *v == '\t')
+                    v++;
+                if (*v == '+' || *v == '-')
+                    v++;
+                while (*v == '0')
+                    v++;
+                if (*v >= '1' && *v <= '9')
+                    g_clone3_enabled = 1;
+                break;
+            }
+        }
+    }
+    return g_clone3_enabled;
+}
+
 static int should_block(long nr)
 {
     if (raw_passthrough_enabled())
@@ -774,6 +808,8 @@ static int should_block(long nr)
     case 426:
     case 427:
         return 1;
+    case 435: /* clone3: Android 11-14 seccomp traps 435; opt-in via BXROOT_PATCH_CLONE3=1 */
+        return clone3_patch_enabled();
     default:
         return 0;
     }

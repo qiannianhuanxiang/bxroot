@@ -66,8 +66,11 @@ int bxroot_livepatch_applied(void);
 /* 成功改写的站点数。 */
 int bxroot_livepatch_hits(void);
 
-/* 其中由运行期指令扫描改写的站点数（99/293，覆盖任意 glibc 版本）。 */
+/* 其中由运行期指令扫描改写的站点数（99/293，开启 BXROOT_PATCH_CLONE3=1 时含 435）。 */
 int bxroot_livepatch_scan_hits(void);
+
+/* 其中由运行期指令扫描将 clone3(435) 中和为 -ENOSYS 的站点数（需 BXROOT_PATCH_CLONE3=1）。 */
+int bxroot_livepatch_clone3_hits(void);
 
 /*
  * path-relay 改写的 openat 内联 svc 站点数（DNS 缺口修复，2026-09-28）。
