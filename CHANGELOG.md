@@ -2,6 +2,25 @@
 
 本项目遵循语义化版本。日期为 UTC。
 
+## Unreleased（main）
+
+**主题：Android 11–14 `clone3(435)` seccomp `SIGSYS(159)` 兼容开关（默认关）+ Android 集成加固。**
+
+### 运行时与工具
+- **Android 11–14（API 30–34）`clone3(435)` 兼容开关 `BXROOT_PATCH_CLONE3=1`（默认关闭）**：
+  - **背景**：AOSP `SECCOMP_ALLOWLIST_COMMON.TXT` 直到 Android 15（API 35）才放行 `clone3(435)`。在 Android 11–14 的应用进程（`untrusted_app`）中，glibc 2.34+ `pthread_create()` 在屏蔽全部信号期间内联发起 `clone3(435)`，被 App seccomp `SECCOMP_RET_TRAP` 直接以 `SIGSYS`（`exit=159`）终止（覆盖 Android 11 与 Android 14 `vivo V2136A` 实机反馈），无法走正常 `-ENOSYS` 回退 `clone(2)`。
+  - **livepatch**（`src/runtime/livepatch.c` / `livepatch.h`）：运行期指令扫描规则新增可选 `clone3(435)` 条目；仅在显式设置 `BXROOT_PATCH_CLONE3=1`（非零）时将 libc 内 `mov x8, #435` 的内联 `svc #0` 原地改写为 `mov x0, #-38`（`0x928004a0`，即 `-ENOSYS`），同时导出 `bxroot_livepatch_clone3_hits()` 计数供诊断/自检使用；默认未设时行为与 v0.2.5 完全一致。
+  - **syscall_guard**（`src/runtime/syscall_guard.c`）：`BXROOT_PATCH_CLONE3=1` 时同步拦截经 `syscall(435, ...)` 发起的 `clone3` 并返回 `-1 / errno=ENOSYS`（设置 `BXROOT_RAW_SYSCALL=1` 时仍保持透传）。
+  - **回归与探针**：新增 `test/clone3/seccomp_trap_clone3.c`、`test/RUN_CLONE3_TRAP.sh`，更新 `test/livepatch/probe_livepatch_scan.c`、`test/livepatch/probe_livepatch_audit.c`。
+- **Android 集成兼容（PR #9）**：
+  - `src/proc/proc.c`：init selftest `[3] ldso` / `[4] rootfs` 改为优先裸 `newfstatat`（嵌套容器回退 `stat()`），修复 `/data/user/0/...` 路径下的误报 `ENOENT`。
+  - `src/runtime/static_exec.c` / `seccomp_fallback.c`：静态映像补齐 `AF_UNIX` `bind(200)` / `connect(203)` 路径翻译，附 `test/test_static_unix_sock.c` 与 `test/test_seccomp_fallback.c` 用例 K。
+  - 新增零依赖 Node.js DNS 兜底脚本 `tools/node-dns-preload.cjs` 及 Android 集成实战说明。
+
+### 验证范围（如实标注）
+- ARM64 Ubuntu 24.04（GCC 13.3.0 / glibc 2.39）容器：`BUILD_RUNTIME.sh -O2` 零告警、16KB 页对齐；`RUN_LIVEPATCH_SCAN.sh` / `RUN_LIVEPATCH_AUDIT.sh` 全过（默认 3 站点；`BXROOT_PATCH_CLONE3=1` 精确 4 站点，其中 `clone3` 改写为 `0x928004a0`，`syscall(435)` 命中 `scg435_delta=1`）；`QEMU_STRACE=1` 下 C 多线程 + `posix_spawn` 与 Node 24（`worker_threads` / `node-pty` / CLI）的 `clone3(435)` 系统调用均归零且 `exit=0`。
+- 官方 Android 14（API 34）模拟器（`SELinux Enforcing`、`untrusted_app`）：实测验证 `livepatch` 的 `mprotect` 改写 `libc.so.6` 零 `execmod` 拒绝；因 `x86_64` 模拟器的 `libndk_translation` 在用户态拦截 guest `clone3` 并剥离代码段映射 `x` 位，ARM64 Android 11–14 真机端到端回归待真机复测闭环。
+
 ## v0.2.5 — 2026-11-03
 
 **主题：Termux 路径兼容 + 静态映像兜底（两项默认关）+ 原生调用集成。** 发行说明见 [`docs/RELEASE-v0.2.5.md`](docs/RELEASE-v0.2.5.md)。

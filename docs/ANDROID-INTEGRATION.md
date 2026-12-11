@@ -105,10 +105,14 @@ NDK 不再带 `libgcc.a`，需 `-nodefaultlibs` 规避自动 `-lgcc`。
 - `bxroot` 是兼容运行时，不是安全沙箱，guest 与宿主 App 共享同一 Android UID。
 - 生产集成建议只 bind `/dev`、`/proc`、`/sys` 与 `0700` 的私有 UDS 桥接目录（可选单个显式工作区），**默认不 bind `/sdcard`**；App 侧 Keystore 密文、配对密钥与审计日志放在 bind 集之外的私有目录（如 `files/security/`），并确保 UDS 文件权限为 `0600`。
 
-### 6. Android 11（API 30）App seccomp 实机观察
+### 6. Android 11–14（API 30–34）App seccomp 与 `clone3(435)` 兼容（`BXROOT_PATCH_CLONE3=1`）
 
-- 在 Android 11（API 30，Phh-Treble GSI，内核 `4.19.127`，arm64-v8a）上实测 Ubuntu 24.04（glibc 2.39）+ Node 24：
-  - 通过 `adb shell run-as <pkg>`（SELinux `runas_app`，不带 zygote App seccomp）运行容器内全部 Node 脚本均正常通过；
-  - 从 App 自身进程（`untrusted_app`，带 Android 11 seccomp 过滤器）启动同一套命令行时，`node -v` 可通过，但真正创建工作线程执行 JS 脚本时进程以 **`exit=159`（`SIGSYS`）** 退出。
-  - 同一 APK 在 Android 16 / 17 真机均正常。高度疑似 Android 11 App seccomp 策略对 glibc 2.34+ `pthread_create` 发起的 `clone3(435)` 触发 `SIGSYS`（Android 12 起改为返回 `ENOSYS` 使 glibc 回退 `clone(2)`）。
-- 尚未在 Android 11 上以实测探针拿到 `si_syscall` 最终确认；面向 Android 11 设备的集成方请将此视为已知待验证边界，或将应用 `minSdk` 设为 31（Android 12+）。
+- **现象与根因**：
+  - 在 Android 11（API 30，Phh-Treble GSI，内核 `4.19.127`）与 Android 14（API 34，`vivo V2136A`）上，通过 `untrusted_app` 启动 Ubuntu 24.04（glibc 2.39）+ Node 24 时，`node -v` 可通过，但凡涉及多线程（如 `pthread_create` / libuv / V8 worker）均以 **`exit=159`（`SIGSYS`）** 终止；而同一套包在 `run-as`（无 App zygote seccomp）或 Android 15 / 16 / 17 真机均正常。
+  - 对照 AOSP `SECCOMP_ALLOWLIST_COMMON.TXT` 核实：`clone3(435)` **直到 Android 15（API 35）才加入应用白名单**（并非 Android 12）。Android 11–14 的 App seccomp 策略对 `clone3(435)` 触发 `SECCOMP_RET_TRAP`，而 glibc 2.34+ 的 `pthread_create()` 在发起 `clone3` 前已屏蔽全部信号，进程在拿到 `-ENOSYS` 回退 `clone(2)` 之前即被内核以 `SIGSYS` 直接杀死。
+- **应对方式（默认关闭、按需启用）**：
+  - 启动器在检测到 **`Build.VERSION.SDK_INT < 35`**（Android 11–14）时注入环境变量 **`BXROOT_PATCH_CLONE3=1`**（建议同时配 `UV_USE_IO_URING=0`）；在 Android 15+（API 35+）不设置该变量，保持原生 `clone3` 零开销路径。
+  - 开启 `BXROOT_PATCH_CLONE3=1` 后：
+    1. `livepatch.c` 的运行期指令扫描会把 libc 中 `mov x8, #435` 的内联 `svc #0` 原地改写为 `mov x0, #-38`（`0x928004a0`，返回 `-ENOSYS`），促使 glibc 立即回退到 `clone(2)`，同时导出 `bxroot_livepatch_clone3_hits()` 供诊断；
+    2. `syscall_guard.c` 同步对经 `syscall(435, ...)` 发起的调用直接返回 `-1 / errno=ENOSYS`（`BXROOT_RAW_SYSCALL=1` 时仍透传）。
+- **验证边界**：ARM64 Ubuntu 24.04 容器中已验证 `RUN_LIVEPATCH_SCAN.sh` / `RUN_LIVEPATCH_AUDIT.sh` 全过、`QEMU_STRACE=1` 下 C 多线程 / `posix_spawn` / Node 24（`worker_threads`、`node-pty`）的 `clone3(435)` 系统调用数归零；官方 Android 14 模拟器（`SELinux Enforcing`、`untrusted_app`）已验证 `mprotect` 改写 `libc.so.6` 零 `execmod` 拒绝。因 `x86_64` 模拟器经 `libndk_translation` 转译（剥离了 guest 代码映射 `x` 位并在用户态自行拦截 `clone3`），原生 ARM64 Android 11–14 真机端到端复测仍待真机闭环。

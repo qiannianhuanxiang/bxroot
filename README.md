@@ -110,7 +110,7 @@ fd/dirfd 形态的 exec 用它。所以最低门槛由 `statx` 决定 = **4.11**
 |---|---|---|
 | `faccessat2` (439) | 5.8 | 拿不到就用 `faccessat`(48) 重放（`sigsys.c`） |
 | `accept` (202) | 始终可用 | 白名单外时用 `accept4(…,0)` 重放（`sigsys.c`） |
-| `clone3` (435) | 5.3 | 被拦时 glibc 自动回退 `clone(2)` |
+| `clone3` (435) | 5.3 | Android 15+ 内核已放行；Android 11–14 应用 seccomp 会对未放行的 `clone3` 触发 `SIGSYS(159)`，设 `BXROOT_PATCH_CLONE3=1` 在用户态中和为 `-ENOSYS` 使 glibc 回退 `clone(2)`（`livepatch.c` / `syscall_guard.c`） |
 | `rseq` (293) | 4.18 | livepatch 站点中和（`livepatch.c`） |
 
 ★ 清单里原先写的 "kernel 4.19" 是从上游 #417 的**症状描述**里抄来的，
@@ -363,6 +363,7 @@ Node 全部 `ENOENT`。
 | `BXROOT_NO_CRASH` | 置 1 不安装崩溃处理器，由客户程序自管 SIGSEGV/SIGBUS |
 | `BXROOT_CRASH_CHAIN` | 置 1 打印现场后链式调用更早注册的 handler（默认关，开启会有双方各一段输出） |
 | `BXROOT_NO_LIVEPATCH` | 置 1 跳过 libc 站点活体补丁（非 Android 环境兜底；正常有 `PR_GET_SECCOMP` 自动门控） |
+| `BXROOT_PATCH_CLONE3` | 置 1（非零）启用 Android 11–14（API 30–34）`clone3(435)` 兼容：在 `livepatch` 与 `syscall_guard` 中将 `clone3` 中和为 `-ENOSYS`（`mov x0, #-38`），避免 App seccomp 在 glibc 2.34+ `pthread_create()` 屏蔽信号时触发 `SIGSYS(159)`；默认关闭，Android 15+ 无需开启。见 [§2.19](docs/已知限制与架构能力边界.md#219-android-1114api-3034app-seccomp-clone3435-兼容开关bxroot_patch_clone31默认关闭) |
 | `BXROOT_NO_TERMUX_COMPAT` | 置 1 关闭 Termux 路径兼容（默认开；rootfs 本身在 `com.termux` 下时自动关闭）。见 [§2.18](docs/已知限制与架构能力边界.md#218-termux-路径兼容默认开启) |
 | `BXROOT_SECCOMP_FALLBACK` | 置 1 为进程内执行的静态映像叠加 seccomp 兜底过滤器（默认关，按目标 envp 判定）。见 [§2.17](docs/已知限制与架构能力边界.md#217-seccomp-兜底层静态映像默认关闭) |
 | `BXROOT_SVC_ALL` | 置 1 时静态映像里号来自寄存器的 `svc` 站点也改写进跳板（默认关） |
@@ -424,6 +425,7 @@ sh test/RUN_EXEC_DIAG.sh        # execveat/fexecve + exec 失败诊断 + 127/126
 sh test/RUN_STATIC_ELF.sh       # 静态/static-PIE/ld.so/ldd 经 stub-loader（带官方对照）
 sh test/RUN_STUB_PATCH.sh       # stub-loader PT_INTERP 补丁：临时目录 + 产物结构
 sh test/RUN_TERMUX_COMPAT.sh    # Termux 路径兼容，真实 runtime 8 项（BXROOT_RUN_RUNTIME=<so> 指定被测库）
+sh test/RUN_CLONE3_TRAP.sh      # Android 11-14 clone3(435) livepatch / syscall_guard -ENOSYS 回退验证
 gcc -O1 -I src/runtime -o /tmp/ptc test/probe_termux_compat.c && /tmp/ptc   # 映射纯函数 37 项
 (cd test && gcc -std=gnu11 -O1 -ffixed-x18 -o /tmp/tsfb test_seccomp_fallback.c -ldl && /tmp/tsfb)  # seccomp 兜底 A–I
 bash issue-regression-test.sh   # 上游 24 issue 的 25 用例回归
